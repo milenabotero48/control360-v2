@@ -264,7 +264,7 @@ function MiDia({ user, onNavegar }) {
 
       {/* ✅ TELEVENC-005: VENCIDOS del mes — PRIORIDAD sobre reintentos y nuevos.
           Son clientes con recarga vencida: retención, plata casi segura. */}
-      <SeccionVencidos lista={filtrarPeriodo(cola.vencidos)} onLlamar={setVencidoActivo} onRefrescar={cargar} />
+      <SeccionVencidos lista={filtrarPeriodo(cola.vencidos)} onLlamar={setVencidoActivo} onRefrescar={cargar} esAdmin={user?.role === 'admin'} />
 
       {/* ✅ TELEVENC-TODOS-001: con Lucy activa la cola de vencidos solo trae
           los que ella escaló. Este interruptor deja ver TODOS — útil cuando la
@@ -809,7 +809,45 @@ function AccionesRapidasVencido({ vencido, onHecho }) {
   );
 }
 
-function SeccionVencidos({ lista = [], onLlamar, onRefrescar }) {
+// ✅ LUCY-RONDA-001 — "Devolver a Lucy": el asesor no logra contacto y el
+// admin le pasa el cliente a Lucy para una ronda nueva. Las reglas (7 días,
+// máx. 2 rondas, exclusiones) las decide el servidor y aquí se muestra el
+// motivo si no se puede.
+function DevolverALucy({ vencido, onHecho }) {
+  const [ocupado, setOcupado] = useState(false);
+  const [msg, setMsg] = useState(null);
+  const devolver = async () => {
+    if (!window.confirm(`¿Pasar a ${vencido.nombre} a Lucy? Anny le avisa por WhatsApp y Lucy lo llama un intento por día hábil. Sale de tu cola mientras tanto.`)) return;
+    setOcupado(true); setMsg(null);
+    try {
+      const res = await fetch(`${API}/llamadas-ia/ronda`, {
+        method: 'POST', headers: authHeaders(),
+        body: JSON.stringify({ vencimientoIds: vencido.equipos.map(e => e.id), avisarWhatsApp: true }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        const r = (json.rechazados || [])[0];
+        throw new Error(r ? `${r.motivo}${r.disponibleDesde ? ` (desde ${fechaBonita(r.disponibleDesde)})` : ''}` : (json.error || 'No se pudo'));
+      }
+      setMsg({ ok: true, t: json.mensaje });
+      setTimeout(() => onHecho?.(), 1800);
+    } catch (e) { setMsg({ ok: false, t: e.message }); }
+    setOcupado(false);
+  };
+  return (
+    <>
+      <button onClick={devolver} disabled={ocupado} style={{
+        marginTop: 6, width: '100%', border: '1px solid #ddd6fe', borderRadius: 9, padding: '8px 0',
+        background: '#f5f3ff', color: '#7c3aed', fontWeight: 800, fontSize: 12.5, cursor: ocupado ? 'wait' : 'pointer', opacity: ocupado ? 0.6 : 1,
+      }}>
+        🔁 Devolver a Lucy
+      </button>
+      {msg && <div style={{ fontSize: 11, marginTop: 4, color: msg.ok ? '#15803d' : '#b45309', fontWeight: 700 }}>{msg.t}</div>}
+    </>
+  );
+}
+
+function SeccionVencidos({ lista = [], onLlamar, onRefrescar, esAdmin = false }) {
   // ✅ TELEVENC-WA-001: cliente al que se le está redactando el WhatsApp
   const [waVencido, setWaVencido] = useState(null);
   if (!lista.length) return null;
@@ -915,6 +953,8 @@ function SeccionVencidos({ lista = [], onLlamar, onRefrescar }) {
             }}>
               💬 Enviar WhatsApp
             </button>
+            {/* ✅ LUCY-RONDA-001 — solo el admin ordena rondas (gastan minutos) */}
+            {esAdmin && <DevolverALucy vencido={v} onHecho={onRefrescar} />}
             {/* ✅ VENC-CICLO-003 — atajos sin abrir el modal */}
             <AccionesRapidasVencido vencido={v} onHecho={onRefrescar} />
           </div>

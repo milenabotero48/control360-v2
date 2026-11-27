@@ -41,7 +41,16 @@ const {
   MAX_LLAMADAS_TOPE,      // ✅ LUCY-PAQUETE-005
   SEGUNDOS_TIMBRE_MIN,    // ✅ LUCY-TIMBRE-006
   SEGUNDOS_TIMBRE_MAX,    // ✅ LUCY-TIMBRE-006
+  // ✅ LUCY-HORARIO-001 / LUCY-RONDA-001
+  ejecutarProgramadasVencidas,
+  programarContinuacion,
+  cancelarContinuacionesPendientes,
+  listarCandidatosRonda,
+  abrirRondaLucy,
+  programarRondaLucy,
+  tenantTieneLucyActiva,
 } = require('../services/llamadasIAService');
+const horarioCO = require('../services/festivosColombia');   // ✅ LUCY-HORARIO-001
 
 // ✅ LUCY-MES-004 / LUCY-PAQUETE-005 — validación compartida por /ejecutar-motor
 // y /programar. Devuelve { error } o { mes, maxLlamadas } ya normalizados.
@@ -518,8 +527,26 @@ router.post('/ejecutar-motor', async (req, res) => {
       return res.status(409).json({ error: 'Ya hay una corrida en curso. Espera a que termine o púlsala en Pausar.' });
     }
 
+    // ✅ LUCY-HORARIO-001: el horario es fijo para todos. Fuera de la ventana
+    // la corrida no se pierde: queda programada para la próxima apertura.
+    if (!horarioCO.enVentanaLlamadas()) {
+      const fechaHora = horarioCO.siguienteAperturaVentana();
+      await db.collection('llamadas_ia_programadas').add({
+        adminId: adminIdObjetivo, fechaHora, tipo: 'mes',
+        mes: opciones.mes, maxLlamadas: opciones.maxLlamadas,
+        estado: 'pendiente', creadaPor: req.user?.nombre || adminIdSesion,
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      return res.status(202).json({
+        iniciado: false, enEsperaHorario: true, fechaHora,
+        mensaje: `Fuera del horario de llamadas (${horarioCO.HORARIO_TEXTO}). Lucy arranca sola el ${horarioCO.fechaHoraBonita(fechaHora)}.`,
+      });
+    }
+    await cancelarContinuacionesPendientes(adminIdObjetivo).catch(() => 0);
+
     await guardarCorrida(adminIdObjetivo, {
       estado: 'en_curso', lanzadas: 0, totalObjetivo: null,
+      tipo: 'mes', motivoDetencion: null, reanudaAt: null,   // ✅ LUCY-RONDA-001
       mes: mesCorrida,                      // ✅ LUCY-MES-004
       paquete: opciones.maxLlamadas,        // ✅ LUCY-PAQUETE-005
       llamandoAhora: null, clienteAhora: null,
@@ -534,7 +561,7 @@ router.post('/ejecutar-motor', async (req, res) => {
 
     ejecutarMotorLlamadas({
       soloAdminId: adminIdObjetivo,
-      ignorarHorario: true,
+      tipoCorrida: 'mes',
       mes: opciones.mes,                    // ✅ LUCY-MES-004 (null = mes actual)
       maxLlamadas: opciones.maxLlamadas,    // ✅ LUCY-PAQUETE-005 (null = sin tope)
     })
@@ -649,6 +676,22 @@ router.post('/corrida/reanudar', async (req, res) => {
       return res.status(400).json({ error: 'La corrida pausada no tiene llamadas pendientes' });
     }
 
+    // ✅ LUCY-HORARIO-001: fuera del horario no se reanuda; queda para la
+    // apertura (si la pausa fue por horario, esa continuación ya existe).
+    if (!horarioCO.enVentanaLlamadas()) {
+      const fechaHora = horarioCO.siguienteAperturaVentana();
+      if (corrida.motivoDetencion !== 'horario') {
+        await cancelarContinuacionesPendientes(adminIdObjetivo).catch(() => 0);
+        await programarContinuacion(adminIdObjetivo, pendientes, fechaHora, 'continuacion', req.user?.nombre || adminIdSesion);
+        await guardarCorrida(adminIdObjetivo, { reanudaAt: fechaHora });
+      }
+      return res.status(202).json({
+        iniciado: false, enEsperaHorario: true, fechaHora,
+        mensaje: `Fuera del horario de llamadas. Las ${pendientes.length} pendiente(s) salen solas el ${horarioCO.fechaHoraBonita(fechaHora)}.`,
+      });
+    }
+    await cancelarContinuacionesPendientes(adminIdObjetivo).catch(() => 0);
+
     await auditar({
       accion: 'reanudar_corrida',
       descripcion: `Corrida de llamadas IA reanudada — ${pendientes.length} pendiente(s) (tenant ${adminIdObjetivo})`,
@@ -664,6 +707,7 @@ router.post('/corrida/reanudar', async (req, res) => {
       llamandoAhora: null,
       clienteAhora: null,
       senalControl: null,
+      motivoDetencion: null, reanudaAt: null,   // ✅ LUCY-HORARIO-001
       reanudadaAt: new Date().toISOString(),
       reanudadaPor: req.user?.nombre || adminIdSesion,
     });
@@ -671,8 +715,8 @@ router.post('/corrida/reanudar', async (req, res) => {
     // Mismo patrón asíncrono que /ejecutar-motor: 202 y el avance por GET /corrida.
     ejecutarMotorLlamadas({
       soloAdminId: adminIdObjetivo,
-      ignorarHorario: true,
       soloVencimientoIds: pendientes,
+      tipoCorrida: corrida.tipo || 'reanudar',
     }).catch(async (e) => {
       console.error('[LLAMADAS-IA] Corrida reanudada falló:', e.message);
       await guardarCorrida(adminIdObjetivo, { estado: 'error', error: e.message });
@@ -742,11 +786,15 @@ router.post('/programar', async (req, res) => {
     const opciones = leerOpcionesCorrida(req.body);
     if (opciones.error) return res.status(400).json({ error: opciones.error });
 
-    const fechaHora = `${fecha}T${hora}`;
+    const fechaHoraPedida = `${fecha}T${hora}`;
     const ahoraCO = new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 16);
-    if (fechaHora <= ahoraCO) {
+    if (fechaHoraPedida <= ahoraCO) {
       return res.status(400).json({ error: 'La fecha y hora deben ser futuras' });
     }
+    // ✅ LUCY-HORARIO-001: una hora fuera de la ventana fija se corre a la
+    // apertura siguiente y se avisa — nunca se programa de noche ni en festivo.
+    const fechaHora = horarioCO.siguienteAperturaVentana(horarioCO.msDeFechaHoraCO(fechaHoraPedida));
+    const ajustada = fechaHora !== fechaHoraPedida;
 
     const ref = await db.collection('llamadas_ia_programadas').add({
       adminId,
@@ -766,8 +814,110 @@ router.post('/programar', async (req, res) => {
       datos: { fechaHora, mes: opciones.mes, maxLlamadas: opciones.maxLlamadas },
     });
 
-    return res.json({ ok: true, id: ref.id, fechaHora, mes: opciones.mes, maxLlamadas: opciones.maxLlamadas });
+    return res.json({
+      ok: true, id: ref.id, fechaHora, mes: opciones.mes, maxLlamadas: opciones.maxLlamadas,
+      ajustada,
+      mensaje: ajustada ? `Esa hora está fuera del horario de llamadas; quedó para el ${horarioCO.fechaHoraBonita(fechaHora)}.` : null,
+    });
   } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ✅ LUCY-RONDA-001 — Ronda nueva de Lucy para clientes rezagados
+// Solo el administrador del tenant (o el SuperAdmin): cada ronda gasta minutos.
+// ═════════════════════════════════════════════════════════════════════════════
+const adminObjetivoRonda = async (req) => {
+  const superAdmin = await esSuperAdmin(req);
+  if (req.user?.role !== 'admin' && !superAdmin) return { error: 'Solo el administrador puede ordenar una ronda de Lucy' };
+  const adminIdSesion = getAdminId(req);
+  const adminId = (superAdmin && (req.body?.adminId || req.query?.adminId)) ? (req.body?.adminId || req.query?.adminId) : adminIdSesion;
+  return { adminId, adminIdSesion };
+};
+
+// GET /api/llamadas-ia/ronda/candidatos — rezagados, con el motivo de cada uno
+router.get('/ronda/candidatos', async (req, res) => {
+  try {
+    const t = await adminObjetivoRonda(req);
+    if (t.error) return res.status(403).json({ error: t.error });
+    const data = await listarCandidatosRonda(t.adminId);
+    return res.json({ ...data, enVentana: horarioCO.enVentanaLlamadas(), proximaApertura: horarioCO.siguienteAperturaVentana() });
+  } catch (err) {
+    console.error('[LUCY-RONDA-001] candidatos:', err.message);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/llamadas-ia/ronda
+// Body: { vencimientoIds: [...], avisarWhatsApp: true|false, fecha?: 'YYYY-MM-DD', hora?: 'HH:mm' }
+router.post('/ronda', async (req, res) => {
+  try {
+    const t = await adminObjetivoRonda(req);
+    if (t.error) return res.status(403).json({ error: t.error });
+    const { adminId, adminIdSesion } = t;
+    const { vencimientoIds, avisarWhatsApp = true, fecha, hora } = req.body || {};
+
+    if (!Array.isArray(vencimientoIds) || !vencimientoIds.length) {
+      return res.status(400).json({ error: 'Selecciona al menos un cliente' });
+    }
+    if (vencimientoIds.length > 400) {
+      return res.status(400).json({ error: 'Máximo 400 equipos por ronda. Divide la selección.' });
+    }
+    if (!(await tenantTieneLucyActiva(adminId))) {
+      return res.status(400).json({ error: 'Lucy no está activa para esta empresa' });
+    }
+
+    // Inicio: lo pedido (corrido a la ventana) o la próxima apertura
+    let inicio;
+    if (fecha || hora) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha || '') || !/^\d{2}:\d{2}$/.test(hora || '')) {
+        return res.status(400).json({ error: 'Fecha u hora inválidas (AAAA-MM-DD y HH:mm)' });
+      }
+      const pedida = `${fecha}T${hora}`;
+      const ahoraCO = new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 16);
+      if (pedida < ahoraCO) return res.status(400).json({ error: 'La fecha y hora deben ser futuras' });
+      inicio = horarioCO.siguienteAperturaVentana(horarioCO.msDeFechaHoraCO(pedida));
+    } else {
+      inicio = horarioCO.siguienteAperturaVentana();
+    }
+
+    const usuario = req.user?.nombre || req.user?.email || adminIdSesion;
+    const { aceptados, rechazados } = await abrirRondaLucy({ adminId, vencimientoIds, usuario });
+    if (!aceptados.length) {
+      return res.status(400).json({ error: 'Ningún equipo seleccionado puede recibir ronda nueva', rechazados });
+    }
+
+    const ids = aceptados.map(v => v.id);
+    const plan = await programarRondaLucy({ adminId, vencimientoIds: ids, inicio, avisoAnny: !!avisarWhatsApp, creadaPor: usuario });
+    const clientes = new Set(aceptados.map(v => v.clienteId)).size;
+
+    await auditar({
+      accion: 'ronda_lucy',
+      descripcion: `Ronda nueva de Lucy: ${clientes} cliente(s), ${ids.length} equipo(s)${avisarWhatsApp ? ', con aviso por WhatsApp' : ''} — desde ${inicio}`,
+      usuarioId: adminIdSesion,
+      usuarioNombre: req.user?.nombre || '',
+      datos: { adminId, vencimientoIds: ids, rechazados: rechazados.length, fechas: plan.fechas, avisarWhatsApp: !!avisarWhatsApp },
+    });
+
+    // Si ya estamos en horario, no se espera al cron de 15 min
+    const ahoraMismo = horarioCO.enVentanaLlamadas() && inicio <= new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 16);
+    if (ahoraMismo) ejecutarProgramadasVencidas().catch(e => console.error('[LUCY-RONDA-001]', e.message));
+
+    const cuando = ahoraMismo
+      ? (avisarWhatsApp ? 'Anny avisa ya por WhatsApp y Lucy empieza a llamar en 1 hora' : 'Lucy empieza a llamar ya')
+      : `${avisarWhatsApp ? 'Anny avisa y Lucy llama' : 'Lucy empieza'} el ${horarioCO.fechaHoraBonita(inicio)}`;
+    return res.json({
+      ok: true,
+      clientes,
+      equipos: ids.length,
+      rechazados,
+      fechas: plan.fechas,
+      mensaje: `Ronda lista para ${clientes} cliente(s). ${cuando}. Un intento por día hábil (${plan.fechas.length} en total).` +
+        (rechazados.length ? ` ${rechazados.length} equipo(s) no entraron.` : ''),
+    });
+  } catch (err) {
+    console.error('[LUCY-RONDA-001] crear:', err.message);
     return res.status(500).json({ error: err.message });
   }
 });

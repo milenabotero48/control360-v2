@@ -7,6 +7,7 @@
 // ✅ FIX TEL-CO-001: enlaces de llamada con indicativo +57 (antes marcaban a Holanda)
 import React, { useState, useEffect, useCallback } from 'react';
 import LlamadasIA from './LlamadasIA';
+import RondaLucy from './RondaLucy';   // ✅ LUCY-RONDA-001
 import ModuloAnny from './components/anny/ModuloAnny';
 // ✅ VENC-KPI-001 / VENC-IMPORT-LOTE-001 / VENC-EDICION-001
 import PanelVencimientos from './PanelVencimientos';
@@ -99,7 +100,7 @@ export default function GestionVencimientos({ user, onNavegar }) {
   // ============================================================
   // FIX MULTI-TENANT-001: vista puede ser 'vencimientos' | 'anny' | 'llamadas_ia'
   // ============================================================
-  const [vista, setVista] = useState('vencimientos'); // 'vencimientos' | 'anny' | 'llamadas_ia'
+  const [vista, setVista] = useState('vencimientos'); // 'vencimientos' | 'anny' | 'llamadas_ia' | 'rezagados'
 
   // ✅ NUEVO: el backend exige una empresa facturadora para cada importación
   const [empresasDisponibles, setEmpresasDisponibles] = useState([]);
@@ -717,6 +718,25 @@ export default function GestionVencimientos({ user, onNavegar }) {
           }}>
           📞 Lucy (Llamadas IA)
         </button>
+
+        {/* ✅ LUCY-RONDA-001 — clientes sin contacto para una ronda nueva de Lucy */}
+        {user?.role === 'admin' && (
+          <button
+            onClick={() => setVista('rezagados')}
+            style={{
+              padding:'12px 20px',
+              border:'none',
+              background: vista === 'rezagados' ? '#7c3aed' : 'transparent',
+              color: vista === 'rezagados' ? '#fff' : '#6b7280',
+              fontSize:13,
+              fontWeight:700,
+              cursor:'pointer',
+              borderRadius:'8px 8px 0 0',
+              whiteSpace:'nowrap'
+            }}>
+            🔁 Rezagados
+          </button>
+        )}
       </div>
 
       {/* ============================================================ */}
@@ -1275,6 +1295,11 @@ export default function GestionVencimientos({ user, onNavegar }) {
           aunque el backend sí los tenía listos. */}
       {vista === 'llamadas_ia' && (
         <LlamadasIA user={user} onNavegar={onNavegar} />
+      )}
+
+      {/* ===== VISTA: REZAGADOS (✅ LUCY-RONDA-001) ===== */}
+      {vista === 'rezagados' && (
+        <RondaLucy user={user} />
       )}
 
       {/* ═══════════════════════════════════════════════════════════════════

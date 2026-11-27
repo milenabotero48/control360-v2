@@ -104,6 +104,8 @@ const diasDesde = (desde, hasta) => {
 // segunda ronda, Lucy normalmente escala mucho antes; esto solo actúa cuando
 // Lucy no llegó a llamar (motor detenido, sin créditos, tope de minutos).
 const DIAS_RESCATE_TELEMERCADEO = 5;
+// ✅ LUCY-RONDA-001: misma cifra que usa el servicio de Lucy
+const { DIAS_RESCATE_RONDA } = require('../services/llamadasIAService');
 
 const ultimoDiaHabilDelMes = (fechaStr) => {
   const [y, m] = fechaStr.split('-').map(Number);
@@ -528,6 +530,7 @@ router.get('/mi-dia', async (req, res) => {
       agendadosAFuturo: 0,  // reprogramados o con compromiso de visita vigente
       sinContacto: 0,       // agotaron los 3 intentos del asesor
       sinFecha: 0,          // dato incompleto
+      enRondaLucy: 0,       // ✅ LUCY-RONDA-001: Lucy los está llamando en una ronda nueva
       rescatados: 0,        // ✅ TELEVENC-RESCATE-001: entraron pese a no estar escalados
       enCola: 0,
     };
@@ -583,6 +586,19 @@ router.get('/mi-dia', async (req, res) => {
 
           if (!v.fechaVencimiento) { diagVencidos.sinFecha++; return false; }
           if (v.fechaVencimiento >= limiteFecha) { diagVencidos.aunNoVencen++; return false; }
+
+          // ✅ LUCY-RONDA-001: en ronda nueva de Lucy el asesor no lo llama
+          // (un canal a la vez). Va ANTES del rescate por antigüedad: estos
+          // vencimientos son viejos por definición y el rescate los metería
+          // de una. Red de seguridad propia: si en DIAS_RESCATE_RONDA días la
+          // ronda no avanzó (sin minutos, Lucy apagada), vuelven a la cola.
+          if (v.estadoCiclo === 'EN_LUCY_RONDA' && v.escaladoTelemercadeo !== true) {
+            const desde = Date.parse(v.rondaLucyDesde || '') || 0;
+            if (Date.now() - desde < DIAS_RESCATE_RONDA * 86400000) {
+              diagVencidos.enRondaLucy++;
+              return false;
+            }
+          }
 
           // ✅ TELEVENC-RESCATE-001: red de seguridad.
           // `escaladoTelemercadeo` lo escribe el webhook de Lucy, o sea DESPUÉS

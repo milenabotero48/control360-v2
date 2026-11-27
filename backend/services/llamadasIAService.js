@@ -39,6 +39,16 @@
 // ============================================================
 
 const { db, admin } = require('../config/firebase');
+// ✅ LUCY-HORARIO-001: ventana FIJA de llamadas + festivos de Colombia
+const horarioCO = require('./festivosColombia');
+// ✅ LUCY-RONDA-001: el módulo Vencimientos debe ver de inmediato los reabiertos
+const vencimientosCache = require('./vencimientosCache');
+
+// ✅ LUCY-RONDA-001 — reglas de la ronda nueva (definidas por Milena)
+const RONDAS_EXTRA_MAX = 2;          // rondas adicionales por vencimiento
+const DIAS_ENTRE_RONDAS = 7;         // días desde el último intento (Lucy o asesor)
+const DIAS_RESCATE_RONDA = 10;       // si la ronda no avanzó, vuelve a la cola humana
+const ESPERA_TRAS_AVISO_MS = 60 * 60 * 1000; // con aviso de Anny, Lucy llama 1 h después
 
 // ─── Config ElevenLabs (Railway) ─────────────────────────────────────────────
 const ELEVEN_API_KEY  = process.env.ELEVENLABS_API_KEY;
@@ -790,28 +800,51 @@ const leerSenalControl = async (adminId) => {
 // ═════════════════════════════════════════════════════════════════════════════
 const RESULTADOS_FINALES = ['cerrada', 'reagendada', 'inactivo_cliente', 'escalado_asesor', 'no_interesado'];
 
-const claveIntento = (clienteId, fechaVencimiento) => `${clienteId}|${fechaVencimiento}`;
+// ✅ LUCY-RONDA-001: la clave incluye la RONDA. Los intentos de una ronda
+// anterior no cuentan en la nueva; el historial no se borra. Las llamadas
+// viejas no traen `ronda` y valen como ronda 0, igual que un vencimiento sin
+// `rondaLucy`. Así todo lo anterior a este cambio sigue contando igual.
+const rondaDe = (x) => Number(x && (x.rondaLucy ?? x.ronda)) || 0;
+const claveIntento = (clienteId, fechaVencimiento, ronda = 0) => `${clienteId}|${fechaVencimiento}|${Number(ronda) || 0}`;
+const msDe = (ts) => (ts && typeof ts.toMillis === 'function') ? ts.toMillis()
+  : (ts && ts._seconds) ? ts._seconds * 1000
+  : (typeof ts === 'string' ? (Date.parse(ts) || 0) : 0);
 
-const construirMapaIntentos = async (adminId, mes) => {
+// Acepta un mes 'YYYY-MM' o una lista de meses (rondas y continuaciones traen
+// vencimientos de varios meses). Una consulta por mes, con el índice que ya
+// existe (adminId + mesVencimiento). Además del conteo devuelve, por
+// vencimiento, la fecha del último intento y su resultado: los usa la regla
+// de los 7 días y la de "reagendado por Lucy".
+const construirMapaIntentos = async (adminId, meses) => {
+  const lista = [...new Set((Array.isArray(meses) ? meses : [meses]).filter(esMesValido))];
   try {
-    const snap = await db.collection('llamadas_ia')
-      .where('adminId', '==', adminId)
-      .where('mesVencimiento', '>=', `${mes}-01`)
-      .where('mesVencimiento', '<=', `${mes}-31`)
-      .get();
-
     const mapa = new Map();
-    snap.forEach(doc => {
-      const l = doc.data() || {};
-      if (l.esPrueba === true) return; // una llamada de prueba no gasta intentos
-      if (!l.clienteId || !l.mesVencimiento) return;
-      const k = claveIntento(l.clienteId, l.mesVencimiento);
-      const actual = mapa.get(k) || { intentos: 0, final: false };
-      actual.intentos += 1;
-      if (RESULTADOS_FINALES.includes(l.resultado)) actual.final = true;
-      mapa.set(k, actual);
-    });
-    console.log(`[LLAMADAS-IA] LUCY-LECTURAS-007: ${snap.size} llamada(s) del mes ${mes} leídas en 1 consulta (tenant ${adminId})`);
+    mapa.ultimaPorVenc = new Map(); // vencimientoId → { ms, resultado }
+    let leidas = 0;
+    for (const mes of lista) {
+      const snap = await db.collection('llamadas_ia')
+        .where('adminId', '==', adminId)
+        .where('mesVencimiento', '>=', `${mes}-01`)
+        .where('mesVencimiento', '<=', `${mes}-31`)
+        .get();
+      leidas += snap.size;
+      snap.forEach(doc => {
+        const l = doc.data() || {};
+        if (l.esPrueba === true) return; // una llamada de prueba no gasta intentos
+        if (!l.clienteId || !l.mesVencimiento) return;
+        const k = claveIntento(l.clienteId, l.mesVencimiento, rondaDe(l));
+        const actual = mapa.get(k) || { intentos: 0, final: false };
+        actual.intentos += 1;
+        if (RESULTADOS_FINALES.includes(l.resultado)) actual.final = true;
+        mapa.set(k, actual);
+        if (l.vencimientoId) {
+          const ms = msDe(l.createdAt);
+          const prev = mapa.ultimaPorVenc.get(l.vencimientoId);
+          if (!prev || ms > prev.ms) mapa.ultimaPorVenc.set(l.vencimientoId, { ms, resultado: l.resultado || null });
+        }
+      });
+    }
+    console.log(`[LLAMADAS-IA] LUCY-LECTURAS-007: ${leidas} llamada(s) de ${lista.join(', ') || '—'} leídas en ${lista.length} consulta(s) (tenant ${adminId})`);
     return mapa;
   } catch (e) {
     console.warn(`[LLAMADAS-IA] LUCY-LECTURAS-007: no se pudo leer el mapa de intentos (${e.message}). Se usa el camino anterior, una consulta por cliente. Crea el índice compuesto llamadas_ia: adminId ASC + mesVencimiento ASC.`);
@@ -824,8 +857,8 @@ const construirMapaIntentos = async (adminId, mes) => {
 // opciones:
 //   soloAdminId    → limita la corrida a UN tenant (manual/programada). El cron
 //                    no lo pasa y recorre todos los tenants ACTIVOS.
-//   ignorarHorario → true en corridas manuales/programadas (el humano eligió
-//                    el momento); el cron respeta la ventana L-V 8-18 / S 9-12.
+//   (✅ LUCY-HORARIO-001: ya no hay `ignorarHorario`; la ventana fija L-V 8-18 /
+//    S 9-12, sin domingos ni festivos, aplica a toda corrida)
 // ═════════════════════════════════════════════════════════════════════════════
 const ejecutarMotorLlamadas = async (opciones = {}) => {
   // ✅ LUCY-PARADA-001: soloVencimientoIds llega solo al REANUDAR una corrida
@@ -835,14 +868,23 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
   //    quedó atrás sin esperar al cron.
   // ✅ LUCY-PAQUETE-005: `maxLlamadas` corta la corrida al llegar a ese número
   //    de llamadas LANZADAS (no evaluadas) en el tenant.
+  // ✅ LUCY-HORARIO-001: `ignorarHorario` ya NO existe. La ventana es fija y
+  // aplica a TODA corrida: cron, manual, programada, reanudada y rondas. Si
+  // alguien la sigue pasando, se ignora. La llamada de prueba va por otra
+  // función y no pasa por aquí.
+  // ✅ LUCY-RONDA-001: con `soloVencimientoIds` (reanudar, continuar tras el
+  // horario o ronda nueva) el motor lee ESOS vencimientos por id, de cualquier
+  // mes. Antes los cruzaba con la consulta del mes actual: reanudar una corrida
+  // de un mes anterior no encontraba nada.
   const {
     soloAdminId = null,
-    ignorarHorario = false,
     soloVencimientoIds = null,
     mes = null,
     maxLlamadas = null,
+    tipoCorrida = null,   // ✅ LUCY-RONDA-001: 'mes' | 'ronda' | 'continuacion' (solo para el panel)
   } = opciones;
 
+  const porIds = !!soloAdminId && Array.isArray(soloVencimientoIds) && soloVencimientoIds.length > 0;
   const mesObjetivo = esMesValido(mes) ? mes : mesActualColombia();
   const topePaquete = Number.isFinite(Number(maxLlamadas)) && Number(maxLlamadas) > 0
     ? Math.min(MAX_LLAMADAS_TOPE, Math.floor(Number(maxLlamadas)))
@@ -850,37 +892,58 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
 
   _reiniciarRepliegueTimbre();   // ✅ LUCY-TIMBRE-006: cada corrida vuelve a intentarlo
 
-  console.log(`[LLAMADAS-IA] Motor — mes ${mesObjetivo}${topePaquete ? ` — paquete de ${topePaquete}` : ' — sin tope de paquete'}${soloAdminId ? ` — SOLO tenant ${soloAdminId}` : ' — todos los tenants activos'}`);
+  console.log(`[LLAMADAS-IA] Motor — ${porIds ? `${soloVencimientoIds.length} vencimiento(s) por id (${tipoCorrida || 'reanudar'})` : `mes ${mesObjetivo}`}${topePaquete ? ` — paquete de ${topePaquete}` : ' — sin tope de paquete'}${soloAdminId ? ` — SOLO tenant ${soloAdminId}` : ' — todos los tenants activos'}`);
 
   try {
-    // 1) Vencimientos del MES OBJETIVO no gestionados
-    let vencQuery = db.collection('vencimientos')
-      .where('fechaVencimiento', '>=', `${mesObjetivo}-01`)
-      .where('fechaVencimiento', '<=', `${mesObjetivo}-31`)
-      .where('gestionado', '==', false);
-    // ✅ FIX LUCY-ELEVEN-001c: si la corrida es de un solo tenant, se filtra
-    // desde la consulta — imposible tocar vencimientos de otros suscriptores.
-    if (soloAdminId) vencQuery = vencQuery.where('adminId', '==', soloAdminId);
+    // 1) Vencimientos a evaluar
+    let vencDocs;
+    if (porIds) {
+      // ✅ LUCY-RONDA-001: por id, en bloques (getAll no tiene el tope de 30
+      // del `in`). AISLAMIENTO: solo los del tenant de la corrida.
+      const ids = [...new Set(soloVencimientoIds.map(String))];
+      vencDocs = [];
+      for (let i = 0; i < ids.length; i += 300) {
+        const refs = ids.slice(i, i + 300).map(id => db.collection('vencimientos').doc(id));
+        const docs = await db.getAll(...refs);
+        docs.forEach(d => {
+          if (!d.exists) return;
+          const v = d.data();
+          if (v.adminId !== soloAdminId || v.gestionado === true) return;
+          vencDocs.push(d);
+        });
+      }
+      // Se respeta el orden de la cola guardada
+      const pos = new Map(ids.map((id, i) => [id, i]));
+      vencDocs.sort((a, b) => pos.get(a.id) - pos.get(b.id));
+    } else {
+      let vencQuery = db.collection('vencimientos')
+        .where('fechaVencimiento', '>=', `${mesObjetivo}-01`)
+        .where('fechaVencimiento', '<=', `${mesObjetivo}-31`)
+        .where('gestionado', '==', false);
+      // ✅ FIX LUCY-ELEVEN-001c: si la corrida es de un solo tenant, se filtra
+      // desde la consulta — imposible tocar vencimientos de otros suscriptores.
+      if (soloAdminId) vencQuery = vencQuery.where('adminId', '==', soloAdminId);
+      vencDocs = (await vencQuery.get()).docs;
+    }
+    const vencSnap = { size: vencDocs.length };
 
-    const vencSnap = await vencQuery.get();
-    if (vencSnap.empty) {
+    if (!vencDocs.length) {
       console.log('[LLAMADAS-IA] Sin vencimientos para procesar');
+      if (soloAdminId) {
+        await guardarCorrida(soloAdminId, {
+          estado: 'terminada', llamadasLanzadas: 0, vencimientosEvaluados: 0,
+          tipo: tipoCorrida || null, pendientes: [], pendientesCount: 0,
+          senalControl: null, llamandoAhora: null, clienteAhora: null,
+        }).catch(() => {});
+      }
       return { tenantsProcesados: 0, llamadasLanzadas: 0, omitidasPorTope: 0 };
     }
 
     // 2) Agrupar por tenant
-    // ✅ LUCY-PARADA-001: al reanudar, solo entran los vencimientos que
-    // quedaron pendientes cuando se pausó. El filtro se aplica aquí y no en la
-    // consulta porque Firestore limita los `in` a 30 elementos.
-    const setPendientes = Array.isArray(soloVencimientoIds) && soloVencimientoIds.length
-      ? new Set(soloVencimientoIds)
-      : null;
-
     const porTenant = {};
-    vencSnap.docs.forEach(doc => {
+    vencDocs.forEach(doc => {
       const d = doc.data();
       if (!d.adminId || !d.clienteId) return;
-      if (setPendientes && !setPendientes.has(doc.id)) return;
       if (!porTenant[d.adminId]) porTenant[d.adminId] = [];
       porTenant[d.adminId].push({ id: doc.id, ...d });
     });
@@ -904,6 +967,7 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
       fallo_proveedor: 0,
       sin_sede: 0, // ✅ SEDE-PRINCIPAL-001
       llamada_sin_direccion: 0, // ✅ LUCY-SINSEDE-008: llamadas lanzadas sin dirección de sede
+      ya_llamado_hoy: 0,        // ✅ LUCY-RONDA-001
     };
 
     for (const [adminId, vencimientos] of Object.entries(porTenant)) {
@@ -942,11 +1006,15 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
       // entre ellos, el vencimiento más próximo. Así el paquete 2 continúa
       // donde quedó el 1 sin necesidad de guardar un cursor, que se pierde con
       // un reinicio. Se ordena en memoria: no hace falta índice nuevo.
-      const mapaIntentos = await construirMapaIntentos(adminId, mesObjetivo);
+      // ✅ LUCY-RONDA-001: una corrida por ids puede traer varios meses
+      const mesesCola = porIds
+        ? [...new Set(vencimientos.map(v => String(v.fechaVencimiento || '').slice(0, 7)))]
+        : [mesObjetivo];
+      const mapaIntentos = await construirMapaIntentos(adminId, mesesCola);
 
       const intentosDe = (v) => {
         if (!mapaIntentos) return 0; // sin mapa no se puede ordenar por intentos
-        return (mapaIntentos.get(claveIntento(v.clienteId, v.fechaVencimiento)) || {}).intentos || 0;
+        return (mapaIntentos.get(claveIntento(v.clienteId, v.fechaVencimiento, rondaDe(v))) || {}).intentos || 0;
       };
 
       vencimientos.sort((a, b) => {
@@ -988,6 +1056,16 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
             await guardarCorrida(adminId, { latidoAt: new Date().toISOString() });
           }
 
+          // ✅ LUCY-HORARIO-001: se cerró la ventana a mitad de corrida → se
+          // pausa sola, guarda la cola y queda programada para la apertura
+          // siguiente. Nadie la tiene que volver a lanzar.
+          if (!horarioCO.enVentanaLlamadas()) {
+            const pendientes = vencimientos.slice(idx).map(v => v.id);
+            detencion = { senal: 'horario', pendientes };
+            console.log(`[LLAMADAS-IA] LUCY-HORARIO-001: fuera del horario fijo — ${pendientes.length} pendiente(s) quedan para ${horarioCO.siguienteAperturaVentana()}`);
+            break;
+          }
+
           const senal = await leerSenalControl(adminId);
           if (senal) {
             // Lo que aún no se ha marcado. Es lo que "Continuar" retoma.
@@ -1009,7 +1087,7 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
           let yaTieneResultadoFinal;
 
           if (mapaIntentos) {
-            const reg = mapaIntentos.get(claveIntento(venc.clienteId, venc.fechaVencimiento)) || { intentos: 0, final: false };
+            const reg = mapaIntentos.get(claveIntento(venc.clienteId, venc.fechaVencimiento, rondaDe(venc))) || { intentos: 0, final: false };
             intentosPrevios = reg.intentos;
             yaTieneResultadoFinal = reg.final;
           } else {
@@ -1018,7 +1096,9 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
               .where('clienteId', '==', venc.clienteId)
               .where('mesVencimiento', '==', venc.fechaVencimiento)
               .get();
-            const previos = existentesSnap.docs.map(d => d.data()).filter(l => l.esPrueba !== true);
+            // ✅ LUCY-RONDA-001: solo cuentan los intentos de la ronda vigente
+            const previos = existentesSnap.docs.map(d => d.data())
+              .filter(l => l.esPrueba !== true && rondaDe(l) === rondaDe(venc));
             intentosPrevios = previos.length;
             yaTieneResultadoFinal = previos.some(i => RESULTADOS_FINALES.includes(i.resultado));
           }
@@ -1034,6 +1114,15 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
           if (venc.escaladoTelemercadeo === true && venc.motivoEscalamiento === 'prioridad_alta') {
             motivos.ya_gestionado++;
             continue;
+          }
+
+          // ✅ LUCY-RONDA-001: dentro de una ronda nueva, apenas el caso vuelve
+          // a un asesor Lucy deja de llamarlo (dos canales la misma semana
+          // molestan), y nunca marca dos veces el mismo día al mismo cliente.
+          if (rondaDe(venc) > 0) {
+            if (venc.escaladoTelemercadeo === true) { motivos.ya_gestionado++; continue; }
+            const ult = mapaIntentos && mapaIntentos.ultimaPorVenc.get(venc.id);
+            if (ult && ult.ms && fechaCO(ult.ms) === fechaCO(Date.now())) { motivos.ya_llamado_hoy++; continue; }
           }
 
           // ✅ LUCY-CAPACIDAD-001: intentos configurables (antes quemado en 2).
@@ -1057,15 +1146,11 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
             continue;
           }
 
-          // Ventana horaria (solo la respeta el cron — ver FIX LUCY-ELEVEN-001c)
-          if (!ignorarHorario) {
-            const ahoraCO = new Date(Date.now() - 5 * 3600 * 1000);
-            const diaSemana = ahoraCO.getUTCDay();
-            const horaActual = ahoraCO.getUTCHours();
-            const horarioValido =
-              (diaSemana >= 1 && diaSemana <= 5 && horaActual >= 8 && horaActual < 18) ||
-              (diaSemana === 6 && horaActual >= 9 && horaActual < 12);
-            if (!horarioValido) {
+          // ✅ LUCY-HORARIO-001: ventana fija para TODA corrida (antes solo el
+          // cron la respetaba). Las de un tenant se pausan arriba; aquí queda
+          // el cron global, que salta y reintenta. Incluye festivos.
+          if (!soloAdminId) {
+            if (!horarioCO.enVentanaLlamadas()) {
               motivos.fuera_de_horario++;
               console.log('[LLAMADAS-IA] Fuera de horario permitido — el cron reintentará');
               continue;
@@ -1118,6 +1203,7 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
             telefono: telefonoRaw,
             mesVencimiento: venc.fechaVencimiento,
             intento: numeroIntento,
+            ronda: rondaDe(venc),   // ✅ LUCY-RONDA-001
             estado: resultadoLanzamiento.ok ? 'en_curso' : 'fallida',
             resultado: null,
             proveedor: 'elevenlabs',
@@ -1143,7 +1229,7 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
             // El mapa se mantiene al día dentro de la corrida: si el mismo
             // cliente apareciera otra vez, ya cuenta con este intento.
             if (mapaIntentos) {
-              const k = claveIntento(venc.clienteId, venc.fechaVencimiento);
+              const k = claveIntento(venc.clienteId, venc.fechaVencimiento, rondaDe(venc));
               const reg = mapaIntentos.get(k) || { intentos: 0, final: false };
               mapaIntentos.set(k, { ...reg, intentos: reg.intentos + 1 });
             }
@@ -1200,7 +1286,8 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
       llamadasLanzadas: totalLanzadas,
       omitidasPorTope,
       vencimientosEvaluados: vencSnap.size,
-      mes: mesObjetivo,        // ✅ LUCY-MES-004 — qué mes se llamó
+      mes: porIds ? null : mesObjetivo,        // ✅ LUCY-MES-004 — qué mes se llamó (null = por ids)
+      tipo: tipoCorrida || (porIds ? 'reanudar' : 'mes'), // ✅ LUCY-RONDA-001
       paquete: topePaquete,    // ✅ LUCY-PAQUETE-005 — tope pedido, null = sin tope
       motivos, // ✅ LUCY-DIAGNOSTICO-002 — desglose visible en el panel
     };
@@ -1210,11 +1297,20 @@ const ejecutarMotorLlamadas = async (opciones = {}) => {
     // 'pausada' conserva la cola para poder continuar; 'cancelada' la descarta.
     if (soloAdminId) {
       if (detencion) {
+        const guarda = detencion.senal === 'pausar' || detencion.senal === 'horario';
+        // ✅ LUCY-HORARIO-001: pausa por horario → continuación automática
+        let reanudaAt = null;
+        if (detencion.senal === 'horario' && detencion.pendientes.length) {
+          reanudaAt = horarioCO.siguienteAperturaVentana();
+          await programarContinuacion(soloAdminId, detencion.pendientes, reanudaAt, 'continuacion', 'Lucy (fin del horario)');
+        }
         await guardarCorrida(soloAdminId, {
           ...resumen,
-          estado: detencion.senal === 'pausar' ? 'pausada' : 'cancelada',
-          pendientes: detencion.senal === 'pausar' ? detencion.pendientes : [],
-          pendientesCount: detencion.senal === 'pausar' ? detencion.pendientes.length : 0,
+          estado: guarda ? 'pausada' : 'cancelada',
+          motivoDetencion: detencion.senal,  // ✅ LUCY-HORARIO-001: 'pausar' | 'horario' | 'cancelar'
+          reanudaAt,
+          pendientes: guarda ? detencion.pendientes : [],
+          pendientesCount: guarda ? detencion.pendientes.length : 0,
           senalControl: null,               // consumida: no frena la próxima corrida
           detenidaAt: new Date().toISOString(),
           llamandoAhora: null,
@@ -1466,6 +1562,42 @@ const procesarResultadoLlamada = async (payload) => {
 //   estado: 'pendiente' | 'ejecutada' | 'cancelada', creadaPor, createdAt }
 // El cron (cada 15 min) ejecuta las vencidas, SIEMPRE scoped al tenant.
 // ═════════════════════════════════════════════════════════════════════════════
+// ✅ LUCY-HORARIO-001 / LUCY-RONDA-001: deja una corrida en cola para una
+// fecha/hora (siempre dentro de la ventana). `tipo`: 'continuacion' | 'ronda'.
+const programarContinuacion = async (adminId, vencimientoIds, fechaHora, tipo, creadaPor) => {
+  const ref = await db.collection('llamadas_ia_programadas').add({
+    adminId,
+    fechaHora,
+    tipo,
+    vencimientoIds,
+    mes: null,
+    maxLlamadas: null,
+    estado: 'pendiente',
+    creadaPor: creadaPor || 'Lucy',
+    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+  return ref.id;
+};
+
+// Al reanudar a mano o lanzar una corrida nueva, la continuación automática
+// pendiente sobra: si no se cancela, la misma cola sonaría dos veces.
+const cancelarContinuacionesPendientes = async (adminId) => {
+  const snap = await db.collection('llamadas_ia_programadas')
+    .where('adminId', '==', adminId)
+    .where('estado', '==', 'pendiente')
+    .get();
+  const lote = db.batch();
+  let n = 0;
+  snap.docs.forEach(d => {
+    if (d.data().tipo === 'continuacion') {
+      lote.update(d.ref, { estado: 'cancelada', motivoCancelacion: 'reemplazada', updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      n++;
+    }
+  });
+  if (n) await lote.commit();
+  return n;
+};
+
 const ejecutarProgramadasVencidas = async () => {
   try {
     const ahora = ahoraColombiaISO();
@@ -1475,28 +1607,358 @@ const ejecutarProgramadasVencidas = async () => {
       .get();
     if (snap.empty) return;
 
-    for (const doc of snap.docs) {
+    // ✅ LUCY-HORARIO-001: fuera de la ventana fija no sale ninguna. Quedan
+    // 'pendiente' y el cron de 15 min las toma apenas abra (una programada
+    // a las 5:55 p. m. que el cron alcanza a las 6:05 sale al día hábil
+    // siguiente, no de noche).
+    if (!horarioCO.enVentanaLlamadas()) return;
+
+    // Más antigua primero: una continuación no debe quedar detrás de otra
+    const docs = snap.docs.slice().sort((a, b) => String(a.data().fechaHora || '').localeCompare(String(b.data().fechaHora || '')));
+    const tenantsEstaVuelta = new Set();
+
+    for (const doc of docs) {
       const prog = doc.data();
       if (!prog.fechaHora || prog.fechaHora > ahora) continue; // aún no es la hora
-      console.log(`[LLAMADAS-IA-CRON] Ejecutando corrida programada ${doc.id} — tenant ${prog.adminId}`);
+      // Una corrida a la vez por tenant: si hay una viva, esta espera
+      if (tenantsEstaVuelta.has(prog.adminId)) continue;
+      const viva = await obtenerUltimaCorrida(prog.adminId).catch(() => null);
+      if (corridaEstaViva(viva)) continue;
+      tenantsEstaVuelta.add(prog.adminId);
+
+      // ✅ LUCY-RONDA-001: primer intento de una ronda con aviso → Anny avisa
+      // primero (dentro del horario) y Lucy queda 1 h después. Si Anny no
+      // puede (apagada o sin WhatsApp), Lucy sigue sin esperar.
+      if (prog.avisoAnny && !prog.avisoEnviadoAt) {
+        let res = { ok: false, error: 'error' };
+        try {
+          const vdocs = await db.getAll(...(prog.vencimientoIds || []).slice(0, 400).map(id => db.collection('vencimientos').doc(String(id))));
+          const vs = vdocs.filter(d => d.exists).map(d => ({ id: d.id, ...d.data() }))
+            .filter(v => v.adminId === prog.adminId && v.gestionado !== true);
+          res = await require('./annyNotificaciones').avisarRondaLucy(prog.adminId, vs); // require tardío: evita ciclos
+        } catch (eA) { res = { ok: false, error: eA.message }; }
+        const nuevaHora = res.ok && res.encolados
+          ? horarioCO.siguienteAperturaVentana(Date.now() + ESPERA_TRAS_AVISO_MS + (res.encolados * 45000))
+          : null;
+        await doc.ref.update({
+          avisoEnviadoAt: new Date().toISOString(),
+          avisoResultado: res.ok ? `${res.encolados} aviso(s) en cola` : (res.error || 'no enviado'),
+          ...(nuevaHora ? { fechaHora: nuevaHora } : {}),
+        });
+        console.log(`[LLAMADAS-IA-CRON] LUCY-RONDA-001: aviso de Anny ${res.ok ? `para ${res.encolados} cliente(s); Lucy llama ${nuevaHora}` : `no salió (${res.error}); Lucy llama ya`}`);
+        if (nuevaHora) { tenantsEstaVuelta.delete(prog.adminId); continue; }
+      }
+
+      console.log(`[LLAMADAS-IA-CRON] Ejecutando corrida programada ${doc.id} — tenant ${prog.adminId}${prog.tipo ? ` (${prog.tipo})` : ''}`);
       await doc.ref.update({
         estado: 'ejecutada',
         ejecutadaAt: admin.firestore.FieldValue.serverTimestamp(),
       });
-      // Scoped al tenant + ignora ventana horaria (el humano eligió la hora)
-      // ✅ LUCY-MES-004 / LUCY-PAQUETE-005: la programación guarda el mes y el
-      // tamaño del paquete que eligió el humano; si no los guardó (corridas
-      // creadas antes de este cambio), el motor usa el mes actual y sin tope.
-      await ejecutarMotorLlamadas({
+
+      const ids = Array.isArray(prog.vencimientoIds) && prog.vencimientoIds.length ? prog.vencimientoIds : null;
+      await guardarCorrida(prog.adminId, {
+        estado: 'en_curso', lanzadas: 0, totalObjetivo: ids ? ids.length : null,
+        mes: ids ? null : (prog.mes || mesActualColombia()),
+        paquete: prog.maxLlamadas || null,
+        tipo: prog.tipo || 'mes',
+        llamandoAhora: null, clienteAhora: null,
+        iniciadaPor: prog.creadaPor || 'programada',
+        iniciadaAt: new Date().toISOString(),
+        latidoAt: new Date().toISOString(),
+        senalControl: null, pendientes: [], pendientesCount: 0,
+        motivoDetencion: null, reanudaAt: null,
+      }).catch(() => {});
+
+      // Scoped al tenant. ✅ LUCY-MES-004 / LUCY-PAQUETE-005: mes y paquete
+      // que eligió el humano. ✅ LUCY-RONDA-001: rondas y continuaciones
+      // traen la lista de vencimientos.
+      // Sin await: el motor tarda (≈3 llamadas/min) y no debe frenar el
+      // resto del cron; el candado por tenant es corridaEstaViva.
+      ejecutarMotorLlamadas({
         soloAdminId: prog.adminId,
-        ignorarHorario: true,
         mes: prog.mes || null,
         maxLlamadas: prog.maxLlamadas || null,
+        soloVencimientoIds: ids,
+        tipoCorrida: prog.tipo || (ids ? 'continuacion' : 'mes'),
       }).catch(e => console.error('[LLAMADAS-IA-CRON] Error en programada:', e.message));
     }
   } catch (e) {
     console.error('[LLAMADAS-IA-CRON] Error revisando programadas:', e.message);
   }
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ✅ LUCY-RONDA-001 (2026-11-26) — Ronda nueva de Lucy para clientes rezagados
+// ─────────────────────────────────────────────────────────────────────────────
+// Problema: Lucy hace máx. 3 intentos por vencimiento; al 2.º sin respuesta lo
+// pasa a telemercadeo; si el asesor tampoco logra contacto en 3 intentos el
+// vencimiento queda PERDIDO (gestionado=true) y nadie lo vuelve a llamar.
+//
+// Solución: Milena (o el admin del tenant) ordena una RONDA NUEVA para los
+// clientes que elija. La ronda NO sube el tope de 3: abre una ronda en la que
+// Lucy vuelve a tener sus intentos. No se borra nada — las llamadas viejas se
+// quedan con su ronda y el vencimiento guarda el historial de rondas.
+//
+// Reglas fijas (decididas por Milena):
+//   · Máximo RONDAS_EXTRA_MAX rondas adicionales por vencimiento.
+//   · Mínimo DIAS_ENTRE_RONDAS días desde el último intento (Lucy o asesor).
+//   · Los PERDIDO por falta de contacto se reabren.
+//   · NUNCA se reabren: "no me interesa", inactivos, renovados, los que ya
+//     recargaron, ni los que tienen llamada, visita o cita agendada a futuro.
+//   · Lucy llama un intento por día hábil, dentro del horario fijo.
+// ═════════════════════════════════════════════════════════════════════════════
+
+const fechaCO = (ms) => new Date(ms - 5 * 3600 * 1000).toISOString().slice(0, 10);
+const DIA_MS = 86400000;
+
+const MOTIVOS_RONDA = {
+  en_ronda:        'Ya está en una ronda de Lucy',
+  ya_recargo:      'Ya recargó',
+  renovado:        'Ya renovó',
+  no_interesa:     'Dijo que no le interesa',
+  inactivo:        'Marcado como inactivo',
+  cerrado:         'Caso cerrado (no fue por falta de contacto)',
+  agendado:        'Tiene llamada agendada a futuro',
+  visita_agendada: 'Tiene visita a la oficina comprometida',
+  agendado_lucy:   'Lucy le agendó una cita',
+  sin_telefono:    'Sin teléfono válido',
+  rondas_agotadas: `Ya tuvo ${RONDAS_EXTRA_MAX} rondas extra`,
+  espera:          `Aún no pasan ${DIAS_ENTRE_RONDAS} días desde el último intento`,
+};
+
+// Decide si UN vencimiento puede recibir ronda nueva. Pura (sin Firestore):
+// la usan el listado de candidatos y la creación, para que la pantalla y el
+// servidor apliquen exactamente la misma regla.
+const evaluarElegibilidadRonda = (v, ctx) => {
+  const { hoy, ahoraMs, ultimaLucy, cliente } = ctx;
+  const t = v.telemercadeo || {};
+  const no = (codigo, extra = {}) => ({ elegible: false, codigo, motivo: MOTIVOS_RONDA[codigo], ...extra });
+
+  if (v.estadoCiclo === 'EN_LUCY_RONDA' && v.gestionado !== true) return no('en_ronda');
+  if (v.yaRecargo === true) return no('ya_recargo');
+  if (v.estadoCiclo === 'RENOVADO') return no('renovado');
+  if (v.motivoNoInteresa || (cliente && cliente.telemercadeoNoInteresa && String(cliente.telemercadeoNoInteresa.hasta || '') >= hoy)) return no('no_interesa');
+  if (v.estadoCiclo === 'INACTIVO') return no('inactivo');
+
+  let reabre = false;
+  if (v.gestionado === true) {
+    if (v.estadoCiclo === 'PERDIDO' && v.motivoPerdido === 'sin_contacto_telemercadeo') reabre = true;
+    else return no('cerrado');
+  }
+
+  // Agendado a futuro. Ojo: "no contestó" del asesor también deja
+  // proximaLlamada (el día hábil siguiente) — eso es un reintento, no una cita.
+  // Se distingue porque el reintento trae intentosFallidos > 0.
+  if (t.compromiso && String(t.compromiso.hasta || '') >= hoy) return no('visita_agendada');
+  if (t.proximaLlamada && String(t.proximaLlamada.fecha || '') > hoy && !(Number(t.intentosFallidos) > 0)) return no('agendado');
+  if (ultimaLucy && ultimaLucy.resultado === 'reagendada') return no('agendado_lucy');
+
+  const tel = v.telefono || (cliente && (cliente.celular || cliente.telefono));
+  if (!normalizarParaLlamada(tel)) return no('sin_telefono');
+
+  if (rondaDe(v) >= RONDAS_EXTRA_MAX) return no('rondas_agotadas');
+
+  const msAsesor = t.ultimaLlamada ? (Date.parse(`${String(t.ultimaLlamada).slice(0, 10)}T12:00:00-05:00`) || 0) : 0;
+  const ultimoMs = Math.max(ultimaLucy ? ultimaLucy.ms || 0 : 0, msAsesor);
+  if (ultimoMs && ahoraMs - ultimoMs < DIAS_ENTRE_RONDAS * DIA_MS) {
+    return no('espera', { disponibleDesde: fechaCO(ultimoMs + DIAS_ENTRE_RONDAS * DIA_MS) });
+  }
+
+  return { elegible: true, codigo: reabre ? 'reabre' : 'ok', motivo: reabre ? 'Se reabre (estaba perdido por falta de contacto)' : null, reabre };
+};
+
+// Los rezagados viven en tres estados. Tres consultas de igualdad (Firestore
+// las resuelve con los índices simples, sin índice compuesto nuevo) en vez de
+// leer la base completa del tenant (Sur tiene ~8.000 vencimientos).
+const ESTADOS_REZAGO = ['EN_TELEMERCADEO', 'PERDIDO', 'EN_LUCY_RONDA'];
+
+const leerContextoRonda = async (adminId, vencimientos) => {
+  const meses = [...new Set(vencimientos.map(v => String(v.fechaVencimiento || '').slice(0, 7)))];
+  const mapa = await construirMapaIntentos(adminId, meses);
+  const clienteIds = [...new Set(vencimientos.map(v => v.clienteId).filter(Boolean))];
+  const clientes = new Map();
+  for (let i = 0; i < clienteIds.length; i += 300) {
+    const docs = await db.getAll(...clienteIds.slice(i, i + 300).map(id => db.collection('clients').doc(id)));
+    docs.forEach(d => { if (d.exists && d.data().adminId === adminId) clientes.set(d.id, d.data()); });
+  }
+  return { ultimaPorVenc: mapa ? mapa.ultimaPorVenc : new Map(), clientes };
+};
+
+// GET candidatos: rezagados agrupados por cliente, con el motivo de cada uno
+const listarCandidatosRonda = async (adminId) => {
+  const vencimientos = [];
+  for (const estado of ESTADOS_REZAGO) {
+    const snap = await db.collection('vencimientos')
+      .where('adminId', '==', adminId)
+      .where('estadoCiclo', '==', estado)
+      .get();
+    snap.docs.forEach(d => vencimientos.push({ id: d.id, ...d.data() }));
+  }
+  // PERDIDO entra solo si fue por falta de contacto: los demás no son rezagados
+  const base = vencimientos.filter(v => v.estadoCiclo !== 'PERDIDO' || v.motivoPerdido === 'sin_contacto_telemercadeo');
+
+  const { ultimaPorVenc, clientes } = await leerContextoRonda(adminId, base);
+  const hoy = fechaCO(Date.now());
+  const ahoraMs = Date.now();
+
+  const porCliente = new Map();
+  for (const v of base) {
+    if (!v.clienteId) continue;
+    const cliente = clientes.get(v.clienteId);
+    if (!cliente) continue; // cliente borrado o de otro tenant
+    const ultimaLucy = ultimaPorVenc.get(v.id) || null;
+    const ev = evaluarElegibilidadRonda(v, { hoy, ahoraMs, ultimaLucy, cliente });
+    const g = porCliente.get(v.clienteId) || {
+      clienteId: v.clienteId,
+      nombre: cliente.nombre || cliente.razonSocial || cliente.empresa || 'Cliente',
+      telefono: v.telefono || cliente.celular || cliente.telefono || '',
+      equipos: [],
+    };
+    g.equipos.push({
+      id: v.id,
+      descripcionEquipo: v.descripcionEquipo || 'Extintor',
+      cantidad: Number(v.cantidad) || 1,
+      fechaVencimiento: v.fechaVencimiento || null,
+      estadoCiclo: v.estadoCiclo,
+      ronda: rondaDe(v),
+      intentosAsesor: Number((v.telemercadeo || {}).intentosFallidos) || 0,
+      ultimaLucyAt: ultimaLucy && ultimaLucy.ms ? new Date(ultimaLucy.ms).toISOString() : null,
+      ultimaAsesor: (v.telemercadeo || {}).ultimaLlamada || null,
+      ...ev,
+    });
+    porCliente.set(v.clienteId, g);
+  }
+
+  const lista = [...porCliente.values()].map(g => {
+    const elegibles = g.equipos.filter(e => e.elegible);
+    const fechas = g.equipos.map(e => String(e.fechaVencimiento || '')).filter(Boolean).sort();
+    return {
+      ...g,
+      elegible: elegibles.length > 0,
+      equiposElegibles: elegibles.length,
+      fechaMasAntigua: fechas[0] || null,
+      // Motivo del grupo cuando nada es elegible: el del primer equipo
+      motivo: elegibles.length ? null : (g.equipos[0] && g.equipos[0].motivo),
+      disponibleDesde: elegibles.length ? null : (g.equipos.map(e => e.disponibleDesde).filter(Boolean).sort()[0] || null),
+    };
+  });
+  lista.sort((a, b) => (b.elegible - a.elegible) || String(a.fechaMasAntigua || '').localeCompare(String(b.fechaMasAntigua || '')));
+
+  const resumen = { clientes: lista.length, elegibles: lista.filter(c => c.elegible).length, porMotivo: {} };
+  lista.forEach(c => c.equipos.forEach(e => { if (!e.elegible) resumen.porMotivo[e.codigo] = (resumen.porMotivo[e.codigo] || 0) + 1; }));
+  return { clientes: lista, resumen, reglas: { rondasExtraMax: RONDAS_EXTRA_MAX, diasEntreRondas: DIAS_ENTRE_RONDAS, horario: horarioCO.HORARIO_TEXTO } };
+};
+
+// Abre la ronda sobre los vencimientos pedidos. Vuelve a evaluar contra el
+// documento ACTUAL (la pantalla pudo quedar vieja). Devuelve lo aceptado y lo
+// rechazado con su motivo.
+const abrirRondaLucy = async ({ adminId, vencimientoIds, usuario }) => {
+  const ids = [...new Set((vencimientoIds || []).map(String))].slice(0, 400);
+  const docs = [];
+  for (let i = 0; i < ids.length; i += 300) {
+    const lote = await db.getAll(...ids.slice(i, i + 300).map(id => db.collection('vencimientos').doc(id)));
+    lote.forEach(d => docs.push(d));
+  }
+  const rechazados = [];
+  const vivos = [];
+  docs.forEach(d => {
+    if (!d.exists) { rechazados.push({ id: d.id, codigo: 'no_existe', motivo: 'No existe' }); return; }
+    const v = { id: d.id, ...d.data() };
+    if (v.adminId !== adminId) { rechazados.push({ id: d.id, codigo: 'ajeno', motivo: 'No pertenece a tu cuenta' }); return; }
+    vivos.push({ ref: d.ref, v });
+  });
+
+  const { ultimaPorVenc, clientes } = await leerContextoRonda(adminId, vivos.map(x => x.v));
+  const hoy = fechaCO(Date.now());
+  const ahoraMs = Date.now();
+  const ahoraISO = new Date().toISOString();
+  const aceptados = [];
+  const batch = db.batch();
+
+  for (const { ref, v } of vivos) {
+    const ev = evaluarElegibilidadRonda(v, { hoy, ahoraMs, ultimaLucy: ultimaPorVenc.get(v.id) || null, cliente: clientes.get(v.clienteId) });
+    if (!ev.elegible) { rechazados.push({ id: v.id, codigo: ev.codigo, motivo: ev.motivo, disponibleDesde: ev.disponibleDesde || null }); continue; }
+    const ronda = rondaDe(v) + 1;
+    batch.update(ref, {
+      rondaLucy: ronda,
+      rondaLucyDesde: ahoraISO,
+      rondaLucyPor: usuario || null,
+      // Historial: se ANOTA, no se borra nada (regla de anular, no eliminar)
+      rondaLucyHistorial: admin.firestore.FieldValue.arrayUnion({
+        ronda, fecha: ahoraISO, por: usuario || null,
+        estadoAnterior: v.estadoCiclo || null,
+        gestionadoAnterior: v.gestionado === true,
+        motivoPerdidoAnterior: v.motivoPerdido || null,
+        intentosAsesorAnteriores: Number((v.telemercadeo || {}).intentosFallidos) || 0,
+      }),
+      gestionado: false,
+      estadoCiclo: 'EN_LUCY_RONDA',
+      motivoPerdido: null,
+      // Sale de la cola del asesor mientras Lucy trabaja (un canal a la vez).
+      // Si Lucy tampoco logra contacto, el webhook lo vuelve a escalar y el
+      // asesor arranca con 3 intentos nuevos.
+      escaladoTelemercadeo: false,
+      motivoEscalamiento: null,
+      'telemercadeo.intentosFallidos': 0,
+      'telemercadeo.sinContacto': false,
+      'telemercadeo.proximaLlamada': null,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    aceptados.push({ ...v, rondaLucy: ronda });
+  }
+  if (aceptados.length) {
+    await batch.commit();
+    vencimientosCache.invalidar(adminId);
+  }
+  return { aceptados, rechazados };
+};
+
+// Siguiente día con ventana (hábil o sábado no festivo), a la misma hora si
+// cabe en la ventana de ese día; si no, a la hora de apertura.
+const mismoHorarioDiaSiguiente = (fechaHora) => {
+  const [f, hm] = fechaHora.split('T');
+  let ms = Date.parse(`${f}T12:00:00-05:00`) + DIA_MS;
+  for (let i = 0; i < 15; i++) {
+    const dia = fechaCO(ms);
+    const v = horarioCO.ventanaDelDia(dia);
+    if (v) {
+      const h = Number(hm.slice(0, 2));
+      return (h >= v.abre && h < v.cierra) ? `${dia}T${hm}` : `${dia}T${String(v.abre).padStart(2, '0')}:00`;
+    }
+    ms += DIA_MS;
+  }
+  return null;
+};
+
+// Programa los intentos de la ronda: uno por día hábil (tantos como
+// maxIntentos del tenant). El primero puede llevar el aviso de Anny.
+const programarRondaLucy = async ({ adminId, vencimientoIds, inicio, avisoAnny, creadaPor }) => {
+  const config = await obtenerConfigTenant(adminId);
+  const dias = Math.max(1, Math.min(5, Number(config.maxIntentos) || MAX_INTENTOS_DEFAULT));
+  const fechas = [inicio];
+  while (fechas.length < dias) {
+    const sig = mismoHorarioDiaSiguiente(fechas[fechas.length - 1]);
+    if (!sig) break;
+    fechas.push(sig);
+  }
+  const ids = [];
+  for (let i = 0; i < fechas.length; i++) {
+    const ref = await db.collection('llamadas_ia_programadas').add({
+      adminId,
+      fechaHora: fechas[i],
+      tipo: 'ronda',
+      intentoRonda: i + 1,
+      vencimientoIds,
+      avisoAnny: i === 0 && !!avisoAnny,
+      mes: null,
+      maxLlamadas: null,
+      estado: 'pendiente',
+      creadaPor: creadaPor || 'Lucy',
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    ids.push(ref.id);
+  }
+  return { programadas: ids, fechas };
 };
 
 module.exports = {
@@ -1518,6 +1980,17 @@ module.exports = {
   MAX_LLAMADAS_TOPE,       // ✅ LUCY-PAQUETE-005
   SEGUNDOS_TIMBRE_MIN,     // ✅ LUCY-TIMBRE-006
   SEGUNDOS_TIMBRE_MAX,     // ✅ LUCY-TIMBRE-006
+  // ✅ LUCY-HORARIO-001 / LUCY-RONDA-001
+  ejecutarProgramadasVencidas,
+  programarContinuacion,
+  cancelarContinuacionesPendientes,
+  listarCandidatosRonda,
+  abrirRondaLucy,
+  programarRondaLucy,
+  evaluarElegibilidadRonda, // expuesta para pruebas
+  RONDAS_EXTRA_MAX,
+  DIAS_ENTRE_RONDAS,
+  DIAS_RESCATE_RONDA,
 };
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1527,11 +2000,8 @@ module.exports = {
 // - Corridas programadas: se revisan cada 15 minutos, a cualquier hora.
 // ════════════════════════════════════════════════════════════════════════════
 
-const esDiaHabil = (fechaStr) => {
-  const [y, m, d] = fechaStr.split('-').map(Number);
-  const diaSemana = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
-  return diaSemana >= 1 && diaSemana <= 5;
-};
+// ✅ LUCY-HORARIO-001: los festivos ya no cuentan como día hábil
+const esDiaHabil = (fechaStr) => horarioCO.esDiaHabil(fechaStr);
 
 const diasHabilesTranscurridosMes = (fechaStr) => {
   const [y, m, d] = fechaStr.split('-').map(Number);

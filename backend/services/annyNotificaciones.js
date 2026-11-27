@@ -983,7 +983,89 @@ function iniciarCronSLAEscalados() {
   console.log('✅ Cron SLA de escalados activo — resumen agrupado en horario (ANNY-SLA-060), incidentes a SuperAdmin (ANNY-INCIDENTE-061)');
 }
 
+// ============================================================
+// ✅ LUCY-RONDA-001 (2026-11-26) — Aviso antes de una ronda nueva de Lucy
+// ------------------------------------------------------------
+// Los clientes rezagados casi nunca contestan un número que no
+// conocen. Antes de que Lucy vuelva a llamar, Anny les escribe
+// UNA vez por cliente para que reconozcan la llamada.
+// - Un mensaje por cliente aunque tenga varios equipos.
+// - Misión REACTIVACION: si el cliente responde, la conversación
+//   sigue como recordatorio de vencimiento.
+// - 45 s entre mensajes, igual que la ronda de vencimientos.
+// - No bloquea la ronda: si Anny está apagada o desconectada,
+//   Lucy llama igual y el motivo queda en el resultado.
+// ============================================================
+async function avisarRondaLucy(adminId, vencimientos) {
+  const activo = await annyService.tenantTieneAnnyActiva(adminId);
+  if (!activo) return { ok: false, error: 'anny_inactivo', encolados: 0 };
+  const cfgDoc = await db.collection('annyConfig').doc(adminId).get();
+  const cfg = cfgDoc.exists ? cfgDoc.data() : {};
+  if (cfg.conexionEstado !== 'conectado') return { ok: false, error: 'whatsapp_desconectado', encolados: 0 };
+
+  let empresaTenant = '';
+  try {
+    const u = await db.collection('users').doc(adminId).get();
+    if (u.exists) empresaTenant = u.data().empresa || u.data().nombre || '';
+  } catch { /* sin nombre de empresa, el saludo funciona igual */ }
+
+  // Agrupar por cliente — AISLAMIENTO: solo vencimientos del tenant
+  const porCliente = new Map();
+  for (const v of vencimientos || []) {
+    if (!v || v.adminId !== adminId || !v.clienteId) continue;
+    const g = porCliente.get(v.clienteId) || { clienteId: v.clienteId, telefono: v.telefono || null, items: [] };
+    if (!g.telefono && v.telefono) g.telefono = v.telefono;
+    g.items.push(v);
+    porCliente.set(v.clienteId, g);
+  }
+  const grupos = [...porCliente.values()];
+  if (!grupos.length) return { ok: true, encolados: 0 };
+
+  (async () => {
+    let enviados = 0;
+    for (const g of grupos) {
+      try {
+        let nombre = '';
+        let telefono = g.telefono;
+        const cliDoc = await db.collection('clients').doc(g.clienteId).get();
+        if (cliDoc.exists && cliDoc.data().adminId === adminId) {
+          const c = cliDoc.data();
+          nombre = c.nombre || c.nombreCompleto || c.razonSocial || '';
+          telefono = telefono || c.celular || c.telefono || null;
+        }
+        if (!telefono) continue;
+
+        const meses = [...new Set(g.items.map(v => mesDeFecha(v.fechaVencimiento)).filter(Boolean))].sort();
+        const mesTxt = meses.length ? formatearMes(meses[0]) : '';
+        const cantidad = g.items.reduce((s, v) => s + (Number(v.cantidad) || 1), 0);
+        const equipoTxt = cantidad > 1 ? `tus ${cantidad} equipos` : `tu ${g.items[0].descripcionEquipo || 'extintor'}`;
+
+        const msg = `Hola${nombre ? ' ' + nombre : ''} 👋 Te escribe Anny${empresaTenant ? ' de ' + empresaTenant : ''}. ` +
+          `La recarga de ${equipoTxt} está vencida${mesTxt ? ' desde ' + mesTxt : ''}. ` +
+          `En estos días te vamos a llamar para agendarla; si prefieres, respóndeme por aquí y lo dejamos listo.`;
+
+        const ok = await notificarClienteWhatsApp(adminId, telefono, msg, 'REACTIVACION');
+        if (ok) {
+          enviados += 1;
+          const ahora = new Date().toISOString();
+          await Promise.all(g.items.map(v => db.collection('vencimientos').doc(v.id).update({
+            ultimaRondaAnny: ahora,
+            avisoRondaLucyAt: ahora,
+          }).catch(() => {})));
+        }
+        await sleep(45000);
+      } catch (e) {
+        console.error('[ANNY-RONDA-LUCY] Error avisando al cliente', g.clienteId, e.message);
+      }
+    }
+    console.log(`[ANNY-RONDA-LUCY] Tenant ${adminId}: ${enviados}/${grupos.length} aviso(s) enviados`);
+  })().catch(e => console.error('[ANNY-RONDA-LUCY]', e.message));
+
+  return { ok: true, encolados: grupos.length };
+}
+
 module.exports = {
+  avisarRondaLucy, // ✅ LUCY-RONDA-001
   notificarClienteWhatsApp,
   ejecutarCobranzaCxC,
   iniciarCronCobranzaAnny,

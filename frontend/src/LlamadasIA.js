@@ -168,6 +168,13 @@ export default function LlamadasIA({ user, onNavegar }) {
         setOcupado(false);
         return;
       }
+      // ✅ LUCY-HORARIO-001: fuera del horario fijo la corrida queda en cola
+      if (data.enEsperaHorario) {
+        mostrarAviso('ok', data.mensaje);
+        cargar();
+        setOcupado(false);
+        return;
+      }
       // ✅ FIX LUCY-DIAGNOSTICO-001: el motor atrapa sus propios errores y
       // responde 200 con { error } — antes eso se veía como "0 llamadas" sin
       // explicación. Ahora el motivo real llega a pantalla.
@@ -254,7 +261,10 @@ export default function LlamadasIA({ user, onNavegar }) {
       });
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || 'Error al programar');
-      mostrarAviso('ok', `Corrida de ${mesBonito(mesCorrida)}${paquete ? ` (paquete de ${paquete})` : ''} programada para el ${progFecha} a las ${progHora} (hora Colombia)`);
+      // ✅ LUCY-HORARIO-001: si la hora caía fuera del horario fijo, el servidor la corrió
+      mostrarAviso('ok', data.ajustada && data.mensaje
+        ? `Corrida de ${mesBonito(mesCorrida)}: ${data.mensaje}`
+        : `Corrida de ${mesBonito(mesCorrida)}${paquete ? ` (paquete de ${paquete})` : ''} programada para el ${progFecha} a las ${progHora} (hora Colombia)`);
       setModalProgramar(false);
       setProgFecha('');
       cargar();
@@ -561,7 +571,15 @@ export default function LlamadasIA({ user, onNavegar }) {
       {/* ═══════════════════════════════════════════════════════════════════ */}
       {corrida?.estado === 'pausada' && (
         <div style={{ background: '#fffbeb', border: '1.5px solid #fcd34d', borderRadius: 12, padding: '14px 16px', marginBottom: 12 }}>
-          <div style={{ fontWeight: 800, fontSize: 12.5, color: '#92400e' }}>⏸ CORRIDA PAUSADA</div>
+          <div style={{ fontWeight: 800, fontSize: 12.5, color: '#92400e' }}>
+            {corrida.motivoDetencion === 'horario' ? '🕗 PAUSADA POR FIN DEL HORARIO' : '⏸ CORRIDA PAUSADA'}
+          </div>
+          {/* ✅ LUCY-HORARIO-001: se retoma sola en la apertura siguiente */}
+          {corrida.reanudaAt && (
+            <div style={{ fontSize: 12, color: '#78350f', marginTop: 2 }}>
+              Sigue sola el {String(corrida.reanudaAt).replace('T', ' a las ')} (hora Colombia). No hace falta volver a lanzarla.
+            </div>
+          )}
           <div style={{ fontSize: 12.5, color: '#78350f', marginTop: 4 }}>
             {corrida.llamadasLanzadas || 0} llamada(s) alcanzaron a salir ·{' '}
             <strong>{corrida.pendientesCount || 0} pendiente(s)</strong> guardado(s)
@@ -654,6 +672,9 @@ export default function LlamadasIA({ user, onNavegar }) {
             <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5, padding: '4px 0' }}>
               <span style={{ color: '#1e3a8a', fontWeight: 700 }}>
                 {p.fechaHora?.replace('T', ' · ')} (hora Colombia)
+                {/* ✅ LUCY-RONDA-001 */}
+                {p.tipo === 'ronda' && <span style={{ fontWeight: 600, color: '#7c3aed' }}> · 🔁 ronda de rezagados, intento {p.intentoRonda || 1}{p.avisoAnny && !p.avisoEnviadoAt ? ' (con aviso de Anny)' : ''}</span>}
+                {p.tipo === 'continuacion' && <span style={{ fontWeight: 600, color: '#b45309' }}> · continúa la corrida pausada por horario</span>}
               </span>
               <button onClick={() => cancelarProgramada(p.id)}
                 style={{ border: 'none', background: 'transparent', color: '#b91c1c', fontWeight: 700, fontSize: 11.5, cursor: 'pointer' }}>
