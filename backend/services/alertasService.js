@@ -282,6 +282,8 @@ const detectarPagoPendiente = async (adminId) => {
     snap.forEach(d => {
       const o = d.data();
       if (!o.pagoVirtualPendienteValidar) return;
+      // ✅ PAGO-CUADRE-006: mismo criterio que la lista de validación
+      if (!require('./validacionPagos').pagoPendienteValidacion(o)) return;
       const fechaCobro = parseFecha(o.fechaCobro) || parseFecha(o.fechaPago) || parseFecha(o.updatedAt);
       if (!fechaCobro) return;
       const h = horasEntre(fechaCobro, ahora);

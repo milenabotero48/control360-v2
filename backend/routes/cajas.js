@@ -868,7 +868,17 @@ router.get('/cierre-diario', async (req, res) => {
         .where('adminId', '==', userId)
         .where('pagoVirtualPendienteValidar', '==', true)
         .get();
-      pagosVirtualesPendientes = snapPagosPendientes.docs.map(d => {
+      // ✅ PAGO-CUADRE-006: el aviso de Caja leía el flag crudo
+      // `pagoVirtualPendienteValidar`, pero la lista donde se valida (Órdenes /
+      // Tesorería) usa el predicado `pagoPendienteValidacion`, que descarta
+      // órdenes anuladas, ya validadas, rechazadas o cuyo pago ya no es
+      // electrónico. Si una orden quedaba con el flag viejo, Caja la mostraba
+      // para siempre y en Órdenes no aparecía para validarla. Mismo criterio
+      // en todo el sistema.
+      const { pagoPendienteValidacion } = require('../services/validacionPagos');
+      pagosVirtualesPendientes = snapPagosPendientes.docs
+        .filter(d => pagoPendienteValidacion(d.data()))
+        .map(d => {
         const o = d.data();
         return {
           ordenId: d.id,
