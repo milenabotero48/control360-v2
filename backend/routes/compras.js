@@ -293,11 +293,27 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ error: 'Neto a pagar invalido' });
     }
 
+    // ✅ COMPRA-DUP-001: idempotencia. El wizard manda una clave única por
+    // compra; si llega dos veces (doble clic, reintento tras un error al
+    // confirmar) se devuelve el MISMO borrador en vez de crear otro número.
+    const claveIdempotencia = String(req.body.claveIdempotencia || '').slice(0, 80);
+    if (claveIdempotencia) {
+      const prev = await db.collection('compras')
+        .where('adminId', '==', adminId)
+        .where('claveIdempotencia', '==', claveIdempotencia)
+        .limit(1).get();
+      if (!prev.empty) {
+        const d = prev.docs[0];
+        return res.status(200).json({ id: d.id, ...d.data(), reutilizada: true });
+      }
+    }
+
     const numero = await genNumeroCompra(adminId);
 
     const nueva = {
       adminId,
       numero,
+      claveIdempotencia: claveIdempotencia || null,
       proveedorId: proveedorId || '',
       proveedorNombre: proveedorNombre || '',
       proveedorNit: proveedorNit || '',
@@ -355,11 +371,14 @@ router.put('/:id', async (req, res) => {
     const data = doc.data();
     if (data.adminId !== adminId) return res.status(403).json({ error: 'Acceso denegado' });
     if (data.estado === 'confirmada') return res.status(400).json({ error: 'Compra ya confirmada. No se puede editar.' });
+    // ✅ COMPRA-DUP-001: solo se edita un borrador (no una compra en proceso o anulada)
+    if (data.estado && data.estado !== 'borrador') return res.status(400).json({ error: `La compra está ${data.estado}. No se puede editar.` });
 
     const update = { ...req.body, updatedAt: admin.firestore.FieldValue.serverTimestamp() };
     // Proteger campos inmutables
     delete update.adminId; delete update.numero; delete update.estado;
     delete update.egresoId; delete update.cxpId; delete update.createdAt;
+    delete update.claveIdempotencia;
 
     await ref.update(update);
     res.json({ id: req.params.id, ...data, ...update });
@@ -378,6 +397,8 @@ router.put('/:id', async (req, res) => {
 //   5. Descuenta caja si pago de contado
 //   6. Cambia estado a 'confirmada'
 router.post('/:id/confirmar', async (req, res) => {
+  let candadoTomado = false;
+  let efectosAplicados = false;
   try {
     const adminId = req.adminId || req.user.uid;
     const ref = db.collection('compras').doc(req.params.id);
@@ -387,6 +408,8 @@ router.post('/:id/confirmar', async (req, res) => {
     const compra = doc.data();
     if (compra.adminId !== adminId) return res.status(403).json({ error: 'Acceso denegado' });
     if (compra.estado === 'confirmada') return res.status(400).json({ error: 'Esta compra ya fue confirmada' });
+    if (compra.estado === 'confirmando') return res.status(409).json({ error: 'Esta compra se está confirmando en este momento. Esperá y recargá la lista.' });
+    if (compra.estado && compra.estado !== 'borrador') return res.status(400).json({ error: `La compra está ${compra.estado}` });
 
     // Validar que todas las lineas esten mapeadas
     const sinMapear = (compra.lineas || []).filter(l => !l.productoId);
@@ -413,6 +436,20 @@ router.post('/:id/confirmar', async (req, res) => {
       }
     }
 
+    // ✅ COMPRA-DUP-001: candado atómico. Dos confirmaciones simultáneas de la
+    // misma compra (doble clic) aplicaban dos veces inventario, egreso y caja.
+    // Solo una pasa de 'borrador' a 'confirmando'; la otra recibe 409.
+    await db.runTransaction(async (tx) => {
+      const fresco = await tx.get(ref);
+      const est = fresco.data()?.estado || 'borrador';
+      if (est !== 'borrador') {
+        const err = new Error(est === 'confirmada' ? 'Esta compra ya fue confirmada' : 'Esta compra se está confirmando en este momento');
+        err.status = 409; throw err;
+      }
+      tx.update(ref, { estado: 'confirmando', confirmandoEn: new Date().toISOString() });
+    });
+    candadoTomado = true;
+
     // 1. Aplicar inventario
     // ✅ INV-KARDEX-001: contexto de la compra para el kardex.
     const alertasMargen = await aplicarCompraAInventario(
@@ -420,6 +457,8 @@ router.post('/:id/confirmar', async (req, res) => {
       { id: req.params.id, numero: compra.numero, proveedorNombre: compra.proveedorNombre, numeroFactura: compra.numeroFactura },
       { id: req.user.uid || req.user.id, nombre: req.user.nombre || req.user.email }
     );
+
+    efectosAplicados = true;
 
     // 2. Crear egreso
     const { db: dbRef } = require('../config/firebase');
@@ -509,6 +548,17 @@ router.post('/:id/confirmar', async (req, res) => {
     });
   } catch (e) {
     console.error('POST confirmar compra:', e);
+    if (e.status === 409) return res.status(409).json({ error: e.message });
+    // ✅ COMPRA-DUP-001: si falló ANTES de tocar inventario, vuelve a borrador
+    // para poder reintentar. Si ya aplicó algo, queda marcada para revisión
+    // (reintentar duplicaría el stock).
+    if (candadoTomado) {
+      try {
+        await db.collection('compras').doc(req.params.id).update(efectosAplicados
+          ? { estado: 'error_confirmacion', errorConfirmacion: e.message, updatedAt: admin.firestore.FieldValue.serverTimestamp() }
+          : { estado: 'borrador', confirmandoEn: null, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      } catch (e2) { console.error('COMPRA-DUP-001 revertir candado:', e2.message); }
+    }
     res.status(500).json({ error: 'Error al confirmar compra', detalle: e.message });
   }
 });

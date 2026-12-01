@@ -97,6 +97,14 @@ export default function GestionCompras({ user }) {
   const [notas, setNotas]                 = useState('');
   const [proveedores, setProveedores]     = useState([]);
   const [guardando, setGuardando]         = useState(false);
+  // ✅ COMPRA-DUP-001: un solo envío por compra. `enviandoRef` frena el doble
+  // clic (el estado de React tarda un render en deshabilitar el botón);
+  // `borradorRef` guarda el borrador ya creado para que un reintento lo
+  // reutilice; `claveRef` es la clave de idempotencia que manda el wizard.
+  const enviandoRef = useRef(false);
+  const borradorRef = useRef(null);
+  const claveRef = useRef(`${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const [compraConfirmada, setCompraConfirmada] = useState(false);
   const [alertasMargen, setAlertasMargen] = useState([]);
   const [modalAnular, setModalAnular]     = useState(null); // compra a anular
   const [pwdAnular, setPwdAnular]         = useState('');
@@ -163,6 +171,11 @@ export default function GestionCompras({ user }) {
     setLineas([]); setRetenciones([]); setNetoPagarManual('');
     setCajaId(''); setFormaPago('Contado'); setNotas('');
     setError(''); setExito(''); setAlertasMargen([]);
+    // ✅ COMPRA-DUP-001: compra nueva → clave nueva, sin borrador previo
+    borradorRef.current = null;
+    claveRef.current = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    enviandoRef.current = false;
+    setCompraConfirmada(false);
   };
 
   const subirXML = (e) => {
@@ -371,6 +384,8 @@ export default function GestionCompras({ user }) {
     if (sinMapear.length > 0) { setError(`Hay ${sinMapear.length} linea(s) sin asignar. Mapealas antes de confirmar.`); return; }
     if (!cabecera.proveedorNombre.trim()) { setError('El nombre del proveedor es obligatorio'); return; }
 
+    if (enviandoRef.current || compraConfirmada) return;
+    enviandoRef.current = true;
     setGuardando(true);
     try {
       const tots = calcularTotales();
@@ -394,16 +409,28 @@ export default function GestionCompras({ user }) {
         xmlNombre
       };
 
-      const r1 = await axios.post(`${API}/compras`, payload, { headers });
-      const compraId = r1.data.id;
+      // ✅ COMPRA-DUP-001: si un intento anterior ya creó el borrador, se
+      // actualiza ese mismo (con lo que se haya corregido) en vez de crear otro.
+      let compraId = borradorRef.current;
+      if (compraId) {
+        await axios.put(`${API}/compras/${compraId}`, payload, { headers });
+      } else {
+        const r1 = await axios.post(`${API}/compras`, { ...payload, claveIdempotencia: claveRef.current }, { headers });
+        compraId = r1.data.id;
+        borradorRef.current = compraId;
+      }
       const r2 = await axios.post(`${API}/compras/${compraId}/confirmar`, {}, { headers });
 
       if (r2.data.alertasMargen?.length > 0) setAlertasMargen(r2.data.alertasMargen);
+      setCompraConfirmada(true);   // el botón no vuelve a habilitarse
       setExito(`Compra confirmada. Inventario actualizado. Egreso creado.`);
       setTimeout(() => { setVista('lista'); cargarLista(); resetWizard(); }, 2500);
+      setGuardando(false);
+      return;
     } catch (e) {
       setError(e.response?.data?.error || 'Error al confirmar compra');
     }
+    enviandoRef.current = false;
     setGuardando(false);
   };
 
@@ -555,7 +582,7 @@ export default function GestionCompras({ user }) {
                   <td style={S.td}>{c.numeroFactura || '—'}</td>
                   <td style={S.td}>{c.fechaFactura || '—'}</td>
                   <td style={{ ...S.td, fontWeight: 700, color: '#16a34a' }}>{fmt(c.netoPagar)}</td>
-                  <td style={S.td}><span style={S.badge(c.estado === 'confirmada' ? '#16a34a' : '#d97706')}>{c.estado === 'confirmada' ? 'Confirmada' : 'Borrador'}</span></td>
+                  <td style={S.td}><span style={S.badge({ confirmada: '#16a34a', anulada: '#dc2626', error_confirmacion: '#dc2626', confirmando: '#2563eb' }[c.estado] || '#d97706')}>{{ confirmada: 'Confirmada', anulada: 'Anulada', error_confirmacion: 'Revisar', confirmando: 'Confirmando…' }[c.estado] || 'Borrador'}</span></td>
                   <td style={S.td}><span style={S.badge(c.origenXML ? '#0284c7' : '#6b7280')}>{c.origenXML ? 'XML DIAN' : 'Manual'}</span></td>
                 </tr>
               ))}
@@ -613,6 +640,18 @@ export default function GestionCompras({ user }) {
             <button style={{ ...S.btnSecundario, color: '#dc2626', borderColor: '#fca5a5' }} onClick={() => { setModalAnular(detalle); setErrorAnular(''); }}>🚫 Anular</button>
           )}
           {detalle.estado === 'anulada' && <span style={S.badge('#dc2626')}>ANULADA</span>}
+          {/* ✅ COMPRA-DUP-001: un borrador no movió inventario, caja ni egreso;
+              se puede eliminar (el backend ya lo permitía, faltaba el botón). */}
+          {(!detalle.estado || detalle.estado === 'borrador') && (
+            <button style={{ ...S.btnSecundario, color: '#dc2626', borderColor: '#fca5a5' }}
+              onClick={async () => {
+                if (!window.confirm(`¿Eliminar el borrador ${detalle.numero}? No movió inventario ni caja.`)) return;
+                try {
+                  await axios.delete(`${API}/compras/${detalle.id}`, { headers });
+                  setVista('lista'); cargarLista();
+                } catch (e) { setError(e.response?.data?.error || 'No se pudo eliminar el borrador'); }
+              }}>🗑️ Eliminar borrador</button>
+          )}
         </div>
       </div>
 
@@ -1106,8 +1145,8 @@ export default function GestionCompras({ user }) {
 
           <div style={{ display: 'flex', gap: 12, marginTop: 24 }}>
             <button style={S.btnSecundario} onClick={() => setPaso(4)}>← Atras</button>
-            <button style={{ ...S.btnVerde, flex: 1, fontSize: 16, padding: '14px' }} onClick={confirmarCompra} disabled={guardando}>
-              {guardando ? 'Procesando...' : 'Confirmar compra'}
+            <button style={{ ...S.btnVerde, flex: 1, fontSize: 16, padding: '14px' }} onClick={confirmarCompra} disabled={guardando || compraConfirmada}>
+              {guardando ? 'Procesando...' : compraConfirmada ? '✓ Compra confirmada' : 'Confirmar compra'}
             </button>
           </div>
         </div>
