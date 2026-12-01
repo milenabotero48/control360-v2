@@ -8,17 +8,26 @@
 // SIMULA por defecto. No cambia nada hasta pasar --aplicar.
 //   node scripts/liberar-adelantos-comprobantes-anulados.js             (todos los tenants)
 //   node scripts/liberar-adelantos-comprobantes-anulados.js <adminId>
-//   node scripts/liberar-adelantos-comprobantes-anulados.js <adminId> --aplicar
+//   node scripts/liberar-adelantos-comprobantes-anulados.js --comprobante=EGR-0695 --aplicar
 require('dotenv').config();
 const { db, admin } = require('../config/firebase');
 const fmt = (n) => '$' + Math.round(Number(n) || 0).toLocaleString('es-CO');
 const APLICAR = process.argv.includes('--aplicar');
+// --comprobante=EGR-0695 (se puede repetir) → solo esos comprobantes anulados
+const SOLO = process.argv.filter(a => a.startsWith('--comprobante='))
+  .map(a => a.split('=')[1].trim().toUpperCase()).filter(Boolean);
 const adminArg = process.argv.slice(2).find(a => !a.startsWith('--'));
 
 (async () => {
   let q = db.collection('egresos').where('esComprobanteNomina', '==', true);
   if (adminArg) q = q.where('userId', '==', adminArg);
-  const comps = (await q.get()).docs.filter(d => d.data().estado === 'ANULADO');
+  const comps = (await q.get()).docs
+    .filter(d => d.data().estado === 'ANULADO')
+    .filter(d => SOLO.length === 0 || SOLO.includes(String(d.data().numero || '').toUpperCase()));
+  if (APLICAR && SOLO.length === 0) {
+    console.log('Por seguridad, --aplicar exige indicar los comprobantes: --comprobante=EGR-XXXX');
+    process.exit(1);
+  }
   console.log(`${APLICAR ? 'APLICANDO' : 'SIMULACIÓN'} · comprobantes de nómina anulados: ${comps.length}`);
 
   let liberados = 0, total = 0;
