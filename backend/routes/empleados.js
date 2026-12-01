@@ -433,7 +433,11 @@ router.get('/anticipos', async (req, res) => {
       if (e.anulado === true) return;
       if (e.esAnticipoNomina !== true) return;
       if (e.cruzadoEnNomina === true) return;
-      if (desde && e.fecha && e.fecha < desde) return;
+      // ✅ NOMINA-ANULAR-COMPROBANTE-001: un adelanto pendiente de un período
+      // ANTERIOR también se descuenta (se liberó al anular un comprobante o
+      // quedó sin cruzar). Antes `fecha < desde` lo dejaba por fuera para
+      // siempre. Solo `hasta` limita. Un adelanto anulado nunca entra.
+      if (e.estado === 'ANULADO') return;
       if (hasta && e.fecha && e.fecha > hasta) return;
       if (empleadoId && e.empleadoId !== empleadoId) return;
 
@@ -846,7 +850,11 @@ router.post('/nomina/preview', async (req, res) => {
         const e = d.data();
         if (e.anulado === true || e.esAnticipoNomina !== true || e.cruzadoEnNomina === true) return;
         if (e.empleadoId !== empleadoId) return;
-        if (desde && e.fecha && e.fecha < desde) return;
+        // ✅ NOMINA-ANULAR-COMPROBANTE-001: un adelanto pendiente de un período
+        // ANTERIOR también se descuenta (se liberó al anular un comprobante o
+        // quedó sin cruzar). Antes `fecha < desde` lo dejaba por fuera para
+        // siempre. Solo `hasta` limita. Un adelanto anulado nunca entra.
+        if (e.estado === 'ANULADO') return;
         if (hasta && e.fecha && e.fecha > hasta) return;
         anticipos.push({
           egresoId: d.id, numero: e.numero, fecha: e.fecha,
@@ -921,7 +929,11 @@ router.post('/nomina/comprobante', async (req, res) => {
       const e = d.data();
       if (e.anulado === true || e.esAnticipoNomina !== true || e.cruzadoEnNomina === true) return;
       if (e.empleadoId !== empleadoId) return;
-      if (desde && e.fecha && e.fecha < desde) return;
+      // ✅ NOMINA-ANULAR-COMPROBANTE-001: un adelanto pendiente de un período
+      // ANTERIOR también se descuenta (se liberó al anular un comprobante o
+      // quedó sin cruzar). Antes `fecha < desde` lo dejaba por fuera para
+      // siempre. Solo `hasta` limita. Un adelanto anulado nunca entra.
+      if (e.estado === 'ANULADO') return;
       if (hasta && e.fecha && e.fecha > hasta) return;
       anticipos.push({
         egresoId: d.id, ref: d.ref, numero: e.numero, fecha: e.fecha,

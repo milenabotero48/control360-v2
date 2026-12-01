@@ -1017,27 +1017,101 @@ router.post('/:id/anular', async (req, res) => {
     if (!doc.exists) return res.status(404).json({ error: 'Egreso no encontrado' });
 
     const egreso = doc.data();
-    if (egreso.estado !== 'PAGADO') return res.status(400).json({ error: 'Solo se pueden anular egresos PAGADOS' });
+    const adminIdAnular = req.adminId || req.user.uid;
+    if (egreso.userId && egreso.userId !== adminIdAnular) return res.status(404).json({ error: 'Egreso no encontrado' });
+    const esComprobante = egreso.esComprobanteNomina === true;
 
-    const montoTotal = Number(egreso.totalPagar) || Number(egreso.monto) || 0;
+    // ═══════════════════════════════════════════════════════════════════════
+    // ✅ NOMINA-ANULAR-COMPROBANTE-001
+    // ───────────────────────────────────────────────────────────────────────
+    // Anular un comprobante de nómina NO liberaba los adelantos que ese
+    // comprobante había descontado: quedaban "cruzados" contra un documento
+    // anulado y la nómina siguiente ya no los traía (caso: quincena anulada
+    // porque no se pagó, rehecha por el mes, sin los adelantos).
+    //
+    // Además:
+    //   · un comprobante que quedó en CxP (PENDIENTE) no se podía anular;
+    //   · con pago mixto `cajaId` va vacío y la plata no volvía a ninguna caja;
+    //   · el documento quedaba sin `anulado: true`, y la PILA, las provisiones
+    //     y los adelantos lo seguían contando como vigente.
+    // ═══════════════════════════════════════════════════════════════════════
+    const anulable = egreso.estado === 'PAGADO' || (esComprobante && egreso.estado === 'PENDIENTE');
+    if (!anulable) {
+      return res.status(400).json({ error: esComprobante
+        ? 'Este comprobante de nómina ya está anulado o no se puede anular'
+        : 'Solo se pueden anular egresos PAGADOS' });
+    }
+    if (egreso.anulado === true) return res.status(400).json({ error: 'Este egreso ya está anulado' });
+
+    // La retención del trabajador ya se consignó en una PILA: anular el
+    // comprobante dejaría ese pago aplicado a una quincena que no existe.
+    if (esComprobante && (Number(egreso.aplicadoRetencionEmpleado) || 0) > 0) {
+      return res.status(409).json({
+        codigo: 'RETENCION_YA_EN_PILA',
+        error: `La retención de ${egreso.numero} ya se descargó en un pago de PILA. Anulá primero ese pago ` +
+               '(Empleados → Pasivo laboral → Pagos registrados) y después este comprobante.'
+      });
+    }
+    // Un adelanto ya descontado en una nómina no se anula suelto: hay que
+    // anular el comprobante que lo descontó, o el trabajador lo pagaría y la
+    // empresa lo devolvería a caja al mismo tiempo.
+    if (egreso.esAnticipoNomina === true && egreso.cruzadoEnNomina === true) {
+      return res.status(409).json({
+        codigo: 'ADELANTO_YA_DESCONTADO',
+        error: `Este adelanto ya se descontó en la nómina ${egreso.cruzadoEnEgresoNumero || ''}. ` +
+               'Anulá primero ese comprobante; el adelanto vuelve a quedar pendiente.'
+      });
+    }
+
+    // Cuánto salió de cada caja. Para comprobantes de nómina el detalle real
+    // está en `abonos[]` (pago mixto, abonos desde CxP); si no hay abonos el
+    // comprobante quedó todo en CxP y no hay plata que devolver.
+    const reversos = {};
+    if (esComprobante && Array.isArray(egreso.abonos)) {
+      for (const a of egreso.abonos) {
+        const m = Number(a?.monto) || 0;
+        if (a?.cajaId && m > 0) reversos[a.cajaId] = (reversos[a.cajaId] || 0) + m;
+      }
+    } else if (egreso.cajaId) {
+      reversos[egreso.cajaId] = Number(egreso.totalPagar) || Number(egreso.monto) || 0;
+    }
+    const montoTotal = Object.values(reversos).reduce((a, b) => a + b, 0);
     const cajaId = egreso.cajaId;
 
-    // Transacción atómica: anular egreso + reversar dinero a caja
+    // Adelantos que este comprobante había descontado
+    const adelantosSnap = esComprobante
+      ? await db.collection('egresos').where('userId', '==', egreso.userId || adminIdAnular)
+          .where('cruzadoEnEgresoId', '==', req.params.id).get()
+      : { docs: [] };
+
+    // Transacción atómica: anular egreso + reversar dinero + liberar adelantos
     const batch = db.batch();
 
     batch.update(ref, {
       estado: 'ANULADO',
+      anulado: true,
       motvoAnulacion: motivo,
+      motivoAnulacion: motivo,
       anuladoPor: req.user.email,
       anuladoEn: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     });
 
-    // Reversar dinero a la caja original
-    if (cajaId) {
-      const cajaRef = db.collection('cajas').doc(cajaId);
-      batch.update(cajaRef, {
-        saldo: admin.firestore.FieldValue.increment(montoTotal),
+    // Reversar dinero a cada caja de donde salió
+    for (const [cId, m] of Object.entries(reversos)) {
+      batch.update(db.collection('cajas').doc(cId), {
+        saldo: admin.firestore.FieldValue.increment(m),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      });
+    }
+
+    for (const d of adelantosSnap.docs) {
+      batch.update(d.ref, {
+        cruzadoEnNomina: false,
+        cruzadoEnEgresoId: null,
+        cruzadoEnEgresoNumero: null,
+        cruzadoEn: null,
+        liberadoPorAnulacionDe: egreso.numero || req.params.id,
         updatedAt: admin.firestore.FieldValue.serverTimestamp()
       });
     }
@@ -1045,13 +1119,13 @@ router.post('/:id/anular', async (req, res) => {
     await batch.commit();
 
     // Movimiento de reversión en caja (visible en Caja → Movimientos)
-    if (cajaId) {
+    for (const [cId, m] of Object.entries(reversos)) {
       await db.collection('movimientos').add({
-        userId: req.adminId || req.user.uid,
-        cajaId,
+        userId: adminIdAnular,
+        cajaId: cId,
         tipo: 'ingreso',
         concepto: `Anulación ${egreso.numero}: ${egreso.concepto}`,
-        monto: montoTotal,
+        monto: m,
         referencia: egreso.numero,
         egresoId: req.params.id,
         creadoPor: req.user.email,
@@ -1072,11 +1146,16 @@ router.post('/:id/anular', async (req, res) => {
         numero: egreso.numero,
         monto: montoTotal,
         cajaId,
+        reversos,
+        adelantosLiberados: adelantosSnap.docs.map(d => d.data().numero || d.id),
         motvoAnulacion: motivo
       }
     });
 
-    res.json({ ok: true, id: req.params.id, estado: 'ANULADO', dineroReversado: montoTotal });
+    res.json({
+      ok: true, id: req.params.id, estado: 'ANULADO', dineroReversado: montoTotal,
+      adelantosLiberados: adelantosSnap.docs.length
+    });
   } catch (e) {
     console.error('POST anular:', e);
     res.status(500).json({ error: 'Error al anular egreso' });

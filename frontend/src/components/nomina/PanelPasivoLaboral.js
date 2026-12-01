@@ -20,6 +20,9 @@ import ModalPagoPrestaciones from './ModalPagoPrestaciones';
 import ModalLiquidacion from './ModalLiquidacion';
 import ModalRetroactivas from './ModalRetroactivas';
 import ModalPagoPILA from './ModalPagoPILA';
+import ModalPrepararPeriodoPILA from './ModalPrepararPeriodoPILA';
+import ModalPagosPILA from './ModalPagosPILA';
+import { nombrePeriodo, EstadoPila } from './pilaUI';
 // ✅ NOMINA-ACTA-REIMPRESION-001: el acta se puede volver a imprimir cuando
 // haga falta — copia para el trabajador, para el contador, o si se perdió.
 import { imprimirActaLiquidacion } from './actaLiquidacion';
@@ -212,12 +215,23 @@ const PanelPasivoLaboral = ({ empleados = [], cajas = [], empresas = [], onCambi
                 <div style={{ fontSize: 22, fontWeight: 800, color: '#dc2626', marginTop: 3 }}>
                   {fmt(pila.totalAPagar)}
                 </div>
-                {pila.totalAPagar > 0 && (
+                {pila.totalEstimado > pila.totalAPagar && (
+                  <div style={{ fontSize: 11, color: '#92400e', marginTop: 3 }}>
+                    Planilla estimada con los meses completos: <strong>{fmt(pila.totalEstimado)}</strong>
+                  </div>
+                )}
+                {/* ✅ PILA-CAUSACION-002: el botón siempre está — antes desaparecía
+                    cuando el pendiente era cero y no había cómo registrar el pago real. */}
+                <div style={{ display: 'flex', gap: 7, justifyContent: 'flex-end', marginTop: 9, flexWrap: 'wrap' }}>
+                  <button onClick={() => setModal({ tipo: 'pilaPagos' })}
+                    style={{ ...S.btnSecondary, padding: '9px 14px', fontSize: 12.5 }}>
+                    Pagos registrados
+                  </button>
                   <button onClick={() => setModal({ tipo: 'pila' })}
-                    style={{ ...S.btnPeligro, marginTop: 9, padding: '9px 18px', fontSize: 12.5 }}>
+                    style={{ ...S.btnPeligro, padding: '9px 18px', fontSize: 12.5 }}>
                     Pagar la planilla
                   </button>
-                )}
+                </div>
               </div>
             )}
           </div>
@@ -245,6 +259,54 @@ const PanelPasivoLaboral = ({ empleados = [], cajas = [], empresas = [], onCambi
                   Pensión, caja de compensación y ARL a cargo de la empresa. Costo propio,
                   ya causado como gasto.
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* ✅ PILA-CAUSACION-002 — la planilla mes a mes, con lo que falta */}
+          {pila.causacionActiva && pila.periodos?.length > 0 && (
+            <div style={{ marginTop: 14, overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                <thead>
+                  <tr>
+                    <th style={S.th}>Mes</th>
+                    <th style={S.th}>Estado</th>
+                    <th style={{ ...S.th, textAlign: 'right' }}>Retenido</th>
+                    <th style={{ ...S.th, textAlign: 'right' }}>Aportes empresa</th>
+                    <th style={{ ...S.th, textAlign: 'right' }}>Planilla estimada</th>
+                    <th style={S.th}></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pila.periodos.map(p => (
+                    <tr key={p.periodo}>
+                      <td style={{ ...S.td, fontWeight: 700, textTransform: 'capitalize' }}>{nombrePeriodo(p.periodo)}</td>
+                      <td style={S.td}><EstadoPila estado={p.estado} /></td>
+                      <td style={S.tdNum}>{fmt(p.retencionSaldo)}</td>
+                      <td style={S.tdNum}>
+                        {fmt(p.patronalSaldo + p.patronalSinMarca)}
+                        {p.patronalSinMarca > 0 && <div style={{ fontSize: 10.5, color: '#b45309', fontWeight: 500 }}>sin preparar</div>}
+                        {p.estado === 'en_curso' && <div style={{ fontSize: 10.5, color: '#94a3b8', fontWeight: 500 }}>se causa al cierre</div>}
+                      </td>
+                      <td style={{ ...S.tdNum, fontWeight: 800 }}>{fmt(p.estimadoPlanilla)}</td>
+                      <td style={{ ...S.td, whiteSpace: 'nowrap' }}>
+                        {p.estado === 'listo' && (
+                          <button style={S.btnMini} onClick={() => setModal({ tipo: 'pila', periodo: p.periodo })}>Pagar</button>
+                        )}
+                        {p.estado === 'causado_sin_marca' && (
+                          <button style={S.btnMini} onClick={() => setModal({ tipo: 'pilaPreparar', periodo: p.periodo })}>Preparar</button>
+                        )}
+                        {p.estado === 'sin_causar' && (
+                          <span style={{ fontSize: 11, color: '#991b1b' }}>Causalo en Provisiones</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 7, lineHeight: 1.55 }}>
+                La planilla del mes = lo retenido al trabajador en las dos quincenas + los aportes de la empresa
+                (pensión, caja, ARL y los no exonerados). Los aportes se causan cuando el mes termina.
               </div>
             </div>
           )}
@@ -483,8 +545,15 @@ const PanelPasivoLaboral = ({ empleados = [], cajas = [], empresas = [], onCambi
       )}
       {modal?.tipo === 'pila' && (
         <ModalPagoPILA
-          pila={pila} cajas={cajas} empresas={empresas}
+          pila={pila} cajas={cajas} empresas={empresas} periodoInicial={modal.periodo}
           onListo={(r) => tras(r.mensaje)} onCerrar={() => setModal(null)} />
+      )}
+      {modal?.tipo === 'pilaPreparar' && (
+        <ModalPrepararPeriodoPILA periodo={modal.periodo}
+          onListo={(r) => tras(r.mensaje)} onCerrar={() => setModal(null)} />
+      )}
+      {modal?.tipo === 'pilaPagos' && (
+        <ModalPagosPILA onListo={(r) => tras(r.mensaje)} onCerrar={() => setModal(null)} />
       )}
     </div>
   );

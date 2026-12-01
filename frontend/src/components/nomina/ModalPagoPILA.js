@@ -28,9 +28,19 @@
 
 import React, { useState } from 'react';
 import { S, Aviso, CampoPin, api, fmt, hoyISO, errorDe } from './nominaUI';
+import { nombrePeriodo, EstadoPila } from './pilaUI';
 
-const ModalPagoPILA = ({ pila, cajas = [], empresas = [], onListo, onCerrar }) => {
-  const sugerido = Math.round(pila?.totalAPagar || 0);
+// ✅ PILA-CAUSACION-002: la planilla se paga POR PERÍODO. Se elige el mes que
+// paga y el pago se aplica solo a ese mes — antes iba al más viejo que
+// encontrara, y así se cruzaron agosto y septiembre.
+const ModalPagoPILA = ({ pila, cajas = [], empresas = [], periodoInicial, onListo, onCerrar }) => {
+  const periodos = (pila?.periodos || []).filter(p => p.estado !== 'en_curso');
+  const porDefecto = periodoInicial
+    || (periodos.find(p => p.estado === 'listo') || periodos[0] || {}).periodo || '';
+  const [periodo, setPeriodo] = useState(porDefecto);
+  const datosPeriodo = (pila?.periodos || []).find(p => p.periodo === periodo) || null;
+  const sugerido = Math.round(datosPeriodo ? datosPeriodo.saldoCausado : (pila?.totalAPagar || 0));
+  const [confirmarIncompleto, setConfirmarIncompleto] = useState(false);
   const [form, setForm] = useState({
     monto: sugerido > 0 ? String(sugerido) : '',
     cajaId: '',
@@ -47,8 +57,9 @@ const ModalPagoPILA = ({ pila, cajas = [], empresas = [], onListo, onCerrar }) =
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
 
   const monto = Number(form.monto) || 0;
-  const saldoRetencion = pila?.retencionEmpleado?.saldo || 0;
-  const saldoPatronal = pila?.patronal?.saldo || 0;
+  const saldoRetencion = datosPeriodo ? datosPeriodo.retencionSaldo : (pila?.retencionEmpleado?.saldo || 0);
+  const saldoPatronal = datosPeriodo ? datosPeriodo.patronalSaldo : (pila?.patronal?.saldo || 0);
+  const periodoIncompleto = !!periodo && (!datosPeriodo || datosPeriodo.estado !== 'listo');
 
   // El backend aplica primero la retención al trabajador y después los aportes
   // propios. Acá se refleja el mismo orden para que el usuario vea qué va a
@@ -62,9 +73,15 @@ const ModalPagoPILA = ({ pila, cajas = [], empresas = [], onListo, onCerrar }) =
     if (monto <= 0) return setError('El monto debe ser mayor a cero');
     if (!form.cajaId) return setError('Indicá desde qué caja o banco sale el pago');
     if (form.pin.length !== 4) return setError('El PIN debe tener 4 dígitos');
+    if (!periodo) return setError('Elegí el mes que paga esta planilla');
+    if (periodoIncompleto && !confirmarIncompleto) {
+      return setError('Este mes no está listo: prepará o causá el mes primero, o marcá la casilla para registrarlo igual.');
+    }
     setGuardando(true);
     try {
-      const r = await api.post('/prestaciones/pila', { ...form, monto });
+      const r = await api.post('/prestaciones/pila', {
+        ...form, monto, periodo, confirmarPeriodoIncompleto: confirmarIncompleto
+      });
       onListo(r.data);
     } catch (e) { setError(errorDe(e, 'No se pudo registrar el pago de la planilla')); }
     setGuardando(false);
@@ -95,6 +112,43 @@ const ModalPagoPILA = ({ pila, cajas = [], empresas = [], onListo, onCerrar }) =
         </div>
 
         <div style={S.modalBody}>
+          <div style={S.field}>
+            <label style={S.label}>Mes que paga esta planilla *</label>
+            <input type="month" style={S.input} value={periodo}
+              onChange={e => { setPeriodo(e.target.value); setConfirmarIncompleto(false); }} />
+            {periodos.length > 0 && (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                {periodos.map(p => (
+                  <button key={p.periodo} type="button" onClick={() => { setPeriodo(p.periodo); setConfirmarIncompleto(false); }}
+                    style={{ ...S.btnMini, borderColor: p.periodo === periodo ? '#0f172a' : undefined }}>
+                    {nombrePeriodo(p.periodo)} · {fmt(p.estimadoPlanilla)}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {periodo && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, fontSize: 12.5, color: '#334155' }}>
+              <EstadoPila estado={datosPeriodo?.estado || 'sin_causar'} />
+              {datosPeriodo?.patronalSinMarca > 0 && (
+                <span>Aportes calculados sin preparar: {fmt(datosPeriodo.patronalSinMarca)}</span>
+              )}
+            </div>
+          )}
+
+          {periodoIncompleto && (
+            <Aviso nivel="grave" style={{ marginBottom: 14 }}>
+              {datosPeriodo?.estado === 'causado_sin_marca'
+                ? <>Los aportes patronales de {nombrePeriodo(periodo)} están calculados pero no preparados. Cerrá esta ventana y usá <strong>Preparar</strong> en la fila del mes; luego registrás el pago completo.</>
+                : <>{nombrePeriodo(periodo)} no tiene la provisión causada. Causá el mes primero; si no, los aportes de este pago irán a gasto y al causar el mes quedarían dobles.</>}
+              <label style={{ display: 'flex', gap: 7, alignItems: 'center', marginTop: 9, fontWeight: 600 }}>
+                <input type="checkbox" checked={confirmarIncompleto} onChange={e => setConfirmarIncompleto(e.target.checked)} />
+                Entiendo el riesgo, registrarlo igual
+              </label>
+            </Aviso>
+          )}
+
           <div style={S.field}>
             <label style={S.label}>Monto de la planilla *</label>
             <input type="number" min="0" step="1" style={S.input}

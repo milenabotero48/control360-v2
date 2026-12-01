@@ -103,7 +103,7 @@ const cargarAnticipos = async (adminId, empleado) => {
   const snap = await db.collection('egresos').where('userId', '==', adminId)
     .select('esAnticipoNomina', 'cruzadoEnNomina', 'anulado', 'empleadoId', 'numero',
             'fecha', 'concepto', 'proveedor', 'categoria', 'totalPagar', 'monto',
-            'esComprobanteNomina', 'periodoNomina').get();
+            'esComprobanteNomina', 'periodoNomina', 'estado').get();
 
   const pendientes = [];
   const sospechosos = [];
@@ -112,7 +112,8 @@ const cargarAnticipos = async (adminId, empleado) => {
 
   snap.docs.forEach(d => {
     const e = d.data();
-    if (e.anulado === true) return;
+    // ✅ NOMINA-ANULAR-COMPROBANTE-001: anulado desde Egresos = estado ANULADO
+    if (e.anulado === true || e.estado === 'ANULADO') return;
     if (e.esComprobanteNomina === true) {
       if (e.empleadoId === empleado.id) {
         comprobantes.push({ numero: e.numero || '', periodoNomina: e.periodoNomina || null });
@@ -1156,6 +1157,12 @@ router.post('/retroactivas', async (req, res) => {
       db.collection('egresos').where('userId', '==', adminId).select('esComprobanteNomina', 'anulado', 'periodoNomina', 'empleadoId', 'liquidacion', 'numero').get()
     ]);
     const empresaExonerada = cfgDoc.exists ? (cfgDoc.data().empresaExoneradaAportes !== false) : true;
+    // ✅ PILA-CAUSACION-002: la ruta retroactiva NO ponía la marca de seguridad
+    // social y sus aportes nunca llegaban al panel de la PILA (causa A del
+    // diagnóstico PILA-CAUSACION-001). Ahora hereda el interruptor igual que la
+    // causación normal de empleados.js.
+    const causarSeguridadSocial = cfgDoc.exists
+      ? (cfgDoc.data().causarSeguridadSocial === true) : false;
 
     const yaCausados = new Set();
     yaSnap.forEach(d => {
@@ -1239,6 +1246,8 @@ router.post('/retroactivas', async (req, res) => {
         naturaleza: 'pasivo',
         tipoERI: 'gasto_personal',
         aplicado: { cesantias: 0, interesesCesantias: 0, prima: 0, vacaciones: 0 },
+        causaSeguridadSocial: causarSeguridadSocial,
+        aplicadoSeguridadSocial: 0,
         pagada: false,
         revertida: false,
         retroactiva: true,
@@ -1311,7 +1320,7 @@ const cargarComprobantes = async (adminId) => {
   const snap = await db.collection('egresos').where('userId', '==', adminId)
     .select('esComprobanteNomina', 'anulado', 'periodoNomina', 'empleadoId', 'empleadoNombre',
             'numero', 'fecha', 'retencionSeguridadSocial', 'causaRetencionEmpleado',
-            'aplicadoRetencionEmpleado').get();
+            'aplicadoRetencionEmpleado', 'estado').get();
   return snap.docs.map(d => ({ id: d.id, ...d.data() }));
 };
 
@@ -1324,9 +1333,17 @@ router.get('/pila', async (req, res) => {
     const filtro = { empleadoId: req.query.empleadoId || undefined };
     const patronal = PL.consolidarSeguridadSocial(provisiones, filtro);
     const retencion = PL.consolidarRetencionEmpleado(comprobantes, filtro);
+    // ✅ PILA-CAUSACION-002: estado por período, para que la pantalla diga qué
+    // falta (causar el mes, marcarlo) en vez de mostrar solo la retención.
+    const periodos = activo ? PL.resumenPeriodosPILA(provisiones, comprobantes, hoyCO()) : [];
+    const totalEstimado = periodos
+      .filter(p => p.estado !== 'en_curso')
+      .reduce((a, p) => a + p.estimadoPlanilla, 0);
 
     res.json({
       causacionActiva: activo,
+      periodos,
+      totalEstimado,
       // Compatibilidad con la primera versión de la pantalla
       ...patronal,
       patronal,
@@ -1358,6 +1375,9 @@ router.post('/pila', async (req, res) => {
     }
     const adminId = resolverAdminId(req);
     const { monto, cajaId, formaPago, empresaId, fecha, operador, notas, pin } = req.body;
+    // ✅ PILA-CAUSACION-002: período que paga la planilla (YYYY-MM). Si viene,
+    // el pago se aplica SOLO a ese mes. Sin período se conserva el FIFO viejo.
+    const periodo = /^\d{4}-\d{2}$/.test(String(req.body.periodo || '')) ? String(req.body.periodo) : null;
 
     const activo = await leerFlagSS(adminId);
     if (!activo) {
@@ -1388,8 +1408,31 @@ router.post('/pila', async (req, res) => {
     // Si el pago no alcanza para las dos, es mejor que quede debiendo aportes
     // propios y no plata del trabajador.
     // ═══════════════════════════════════════════════════════════════════════
-    const planRet = PL.planificarAplicacionRetencion(comprobantes, num(monto));
-    const plan = PL.planificarAplicacionSS(provisiones, planRet.sobrante);
+    // ✅ PILA-CAUSACION-002: si el período no tiene los aportes patronales
+    // causados, el pago real iría casi todo a "excedente como gasto" y, cuando
+    // después se cause el mes, el gasto quedaría DOBLE. Se frena y se dice qué
+    // hacer, salvo que la usuaria confirme a sabiendas.
+    if (periodo && req.body.confirmarPeriodoIncompleto !== true) {
+      const [estadoPer] = PL.resumenPeriodosPILA(provisiones, comprobantes, hoyCO(),
+        { soloPendientes: false, periodo });
+      if (!estadoPer || estadoPer.estado !== 'listo') {
+        const estado = estadoPer?.estado || 'sin_causar';
+        const textos = {
+          sin_causar: `El mes ${periodo} no tiene la provisión causada. Causalo primero (Empleados → Provisiones) para que los aportes patronales queden como pasivo.`,
+          causado_sin_marca: `El mes ${periodo} está causado, pero sin la marca de seguridad social. Usá "Preparar período" para marcarlo antes de pagar.`,
+          en_curso: `El mes ${periodo} todavía no ha terminado. La PILA de un mes se paga cuando el mes cerró.`,
+        };
+        return res.status(409).json({
+          codigo: 'PERIODO_PILA_INCOMPLETO', estado, periodo,
+          detalle: estadoPer || null,
+          error: textos[estado] || `El período ${periodo} no está listo para pagar.`
+        });
+      }
+    }
+
+    const filtroPer = periodo ? { periodo } : {};
+    const planRet = PL.planificarAplicacionRetencion(comprobantes, num(monto), filtroPer);
+    const plan = PL.planificarAplicacionSS(provisiones, planRet.sobrante, filtroPer);
     const sobranteFinal = plan.sobrante;
 
     const fechaPago = String(fecha || hoyCO()).slice(0, 10);
@@ -1407,6 +1450,7 @@ router.post('/pila', async (req, res) => {
       tipo: 'pago_pila', estado: 'PAGADO', cuadrado: true, legalizado: true,
       esPagoPasivoLaboral: true,
       conceptoPasivo: 'seguridadSocial',
+      periodoPILA: periodo || '',
       descargaRetencionEmpleado: planRet.aplicado,
       descargaAportesPatronales: plan.aplicado,
       excedenteGasto: sobranteFinal,
@@ -1443,6 +1487,7 @@ router.post('/pila', async (req, res) => {
       excedenteGasto: sobranteFinal,
       aplicaciones: [...planRet.aplicaciones, ...plan.aplicaciones],
       fecha: fechaPago, periodo: fechaPago.slice(0, 7),
+      periodoPILA: periodo || '',
       cajaId, formaPago: formaPago || '', empresaId: empresaId || '',
       anulado: false, naturaleza: 'descargue_pasivo',
       creadoPor: req.user.email,
@@ -1459,7 +1504,8 @@ router.post('/pila', async (req, res) => {
       });
       await db.collection('movimientos').add({
         userId: adminId, cajaId, tipo: 'egreso', monto: num(monto),
-        concepto: 'Planilla PILA · aportes patronales', referencia: numero,
+        concepto: `Planilla PILA${periodo ? ` ${periodo}` : ''} · retención y aportes patronales`, referencia: numero,
+        egresoId: egresoRef.id,
         formaPago: formaPago || '', creadoPor: req.user.email,
         createdAt: admin.firestore.FieldValue.serverTimestamp()
       });
@@ -1490,6 +1536,243 @@ router.post('/pila', async (req, res) => {
   } catch (e) {
     console.error('POST prestaciones/pila:', e);
     res.status(500).json({ error: e.message || 'Error al registrar el pago de la PILA' });
+  }
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ✅ PILA-CAUSACION-002 — corrección de períodos y pagos de la PILA
+// ─────────────────────────────────────────────────────────────────────────────
+// GET  /api/prestaciones/pila/periodo/:periodo         · estado completo del mes
+// POST /api/prestaciones/pila/periodo/:periodo/marcar  · marca las provisiones
+//        del mes como pasivo de seguridad social (preview sin PIN, aplicar con PIN)
+// GET  /api/prestaciones/pila/pagos                    · pagos de PILA registrados
+// POST /api/prestaciones/pila/pagos/:egresoId/anular   · anula un pago de PILA y
+//        revierte TODO: retención, aportes, caja/banco y el egreso
+//
+// Así se corrigen los meses que quedaron cruzados: se anula el pago mal
+// aplicado y se vuelve a registrar indicando el período correcto.
+// Nunca se borra nada: todo queda anulado con PIN, motivo y auditoría.
+// ═════════════════════════════════════════════════════════════════════════════
+const PERIODO_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+/** Egresos que parecen la PILA digitada como gasto "Nómina" en el mes siguiente. */
+const egresosPilaComoGasto = async (adminId, periodo) => {
+  const [a, m] = periodo.split('-').map(Number);
+  const sig = m === 12 ? `${a + 1}-01` : `${a}-${String(m + 1).padStart(2, '0')}`;
+  const snap = await db.collection('egresos').where('userId', '==', adminId)
+    .select('numero', 'fecha', 'categoria', 'concepto', 'notas', 'monto', 'estado', 'anulado',
+            'esComprobanteNomina', 'esPagoPasivoLaboral', 'tipo').get();
+  return snap.docs.map(d => ({ id: d.id, ...d.data() }))
+    .filter(e => e.anulado !== true && e.estado !== 'ANULADO')
+    .filter(e => e.esComprobanteNomina !== true && e.esPagoPasivoLaboral !== true && e.tipo !== 'pago_pila')
+    .filter(e => [periodo, sig].includes(String(e.fecha || '').slice(0, 7)))
+    .filter(e => /pila|seguridad social|aportes|planilla/i.test(`${e.concepto || ''} ${e.notas || ''}`))
+    .map(e => ({ id: e.id, numero: e.numero || '', fecha: String(e.fecha || '').slice(0, 10),
+                 categoria: e.categoria || '', concepto: e.concepto || '', monto: num(e.monto) }));
+};
+
+router.get('/pila/periodo/:periodo', async (req, res) => {
+  try {
+    const adminId = resolverAdminId(req);
+    const periodo = String(req.params.periodo);
+    if (!PERIODO_RE.test(periodo)) return res.status(400).json({ error: 'Período inválido (YYYY-MM)' });
+    const [provisiones, comprobantes] = await Promise.all([cargarProvisiones(adminId), cargarComprobantes(adminId)]);
+    const [estado] = PL.resumenPeriodosPILA(provisiones, comprobantes, hoyCO(), { soloPendientes: false, periodo });
+    const pagos = await db.collection('pagos_prestaciones').where('userId', '==', adminId).get();
+    const aplicadosAlPeriodo = pagos.docs.map(d => ({ id: d.id, ...d.data() }))
+      .filter(p => p.tipoPago === 'pila' && p.anulado !== true)
+      .map(p => ({
+        egresoId: p.egresoId, numero: p.numero, fecha: p.fecha, monto: num(p.monto),
+        periodoPILA: p.periodoPILA || '',
+        aplicadoAlPeriodo: (p.aplicaciones || [])
+          .filter(a => a.comprobanteId
+            ? comprobantes.some(c => c.id === a.comprobanteId && PL.periodoDeComprobante(c) === periodo)
+            : String(a.periodo || '').startsWith(periodo))
+          .reduce((s, a) => s + num(a.aplicar), 0),
+      }))
+      .filter(p => p.aplicadoAlPeriodo > 0 || p.periodoPILA === periodo);
+    res.json({
+      periodo,
+      estado: estado || { periodo, estado: 'sin_causar', retencionSaldo: 0, patronalSaldo: 0, patronalSinMarca: 0, estimadoPlanilla: 0 },
+      pagos: aplicadosAlPeriodo,
+      egresosComoGasto: await egresosPilaComoGasto(adminId, periodo),
+    });
+  } catch (e) {
+    console.error('GET pila/periodo:', e);
+    res.status(500).json({ error: 'Error al consultar el período de la PILA' });
+  }
+});
+
+router.post('/pila/periodo/:periodo/marcar', async (req, res) => {
+  try {
+    if (req.user.role !== 'admin') return res.status(403).json({ error: 'Solo el admin puede preparar períodos de la PILA' });
+    const adminId = resolverAdminId(req);
+    const periodo = String(req.params.periodo);
+    if (!PERIODO_RE.test(periodo)) return res.status(400).json({ error: 'Período inválido (YYYY-MM)' });
+    if (!(await leerFlagSS(adminId))) {
+      return res.status(409).json({ codigo: 'CAUSACION_SS_APAGADA', error: 'La causación de seguridad social está apagada en Ajustes.' });
+    }
+    if (periodo >= hoyCO().slice(0, 7)) {
+      return res.status(409).json({ codigo: 'MES_EN_CURSO', error: `El mes ${periodo} no ha terminado. Se prepara cuando cierre.` });
+    }
+
+    const provisiones = await cargarProvisiones(adminId);
+    const sinMarca = provisiones
+      .filter(p => p.revertida !== true && PL.periodoDeProvision(p) === periodo && p.causaSeguridadSocial !== true);
+    const total = sinMarca.reduce((a, p) => a + num(p.totalSeguridadSocial), 0);
+    const riesgo = await egresosPilaComoGasto(adminId, periodo);
+
+    const resumen = {
+      periodo,
+      provisiones: sinMarca.map(p => ({ id: p.id, empleadoNombre: p.empleadoNombre || '', diasTrabajados: p.diasTrabajados,
+                                        totalSeguridadSocial: num(p.totalSeguridadSocial), retroactiva: p.retroactiva === true })),
+      totalAportes: total,
+      egresosComoGasto: riesgo,
+      aviso: riesgo.length > 0
+        ? `Hay ${riesgo.length} egreso(s) que parecen la PILA de este mes registrada como gasto. ` +
+          'Si marcás el mes, esos aportes quedan como pasivo Y como gasto: anulá esos egresos y registrá el pago desde la PILA.'
+        : null,
+    };
+
+    if (req.body.preview === true) return res.json({ preview: true, ...resumen });
+    if (sinMarca.length === 0) return res.status(400).json({ error: `El mes ${periodo} no tiene provisiones sin marcar.`, ...resumen });
+
+    const verif = await verificarPin(req.user.uid || req.user.id, req.body.pin, 'editar_egreso_pagado');
+    if (!verif.ok) return res.status(403).json({ error: verif.error, codigo: verif.codigo });
+    const motivo = String(req.body.motivo || '').trim();
+    if (motivo.length < 10) return res.status(400).json({ error: 'Escribí el motivo (mínimo 10 caracteres)' });
+
+    const batch = db.batch();
+    for (const p of sinMarca) {
+      batch.update(db.collection('provisiones_prestaciones').doc(p.id), {
+        causaSeguridadSocial: true,
+        aplicadoSeguridadSocial: 0,
+        marcadaSSPor: req.user.email,
+        marcadaSSEn: new Date().toISOString(),
+        marcadaSSMotivo: motivo,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      });
+    }
+    await batch.commit();
+
+    await registrarAuditoria({
+      accion: 'PILA_PERIODO_MARCADO', modulo: 'prestaciones',
+      descripcion: `Período ${periodo} marcado como pasivo de seguridad social: ${sinMarca.length} provisión(es) por ${fmt(total)}. Motivo: ${motivo}`,
+      usuarioId: adminId, usuarioNombre: req.user.email, documento: `PILA-${periodo}`,
+      datos: { ...resumen, motivo }
+    });
+
+    res.json({ ok: true, ...resumen,
+      mensaje: `Listo: ${fmt(total)} de aportes patronales de ${periodo} quedaron como pasivo de la PILA.` });
+  } catch (e) {
+    console.error('POST pila/periodo/marcar:', e);
+    res.status(500).json({ error: 'Error al preparar el período de la PILA' });
+  }
+});
+
+router.get('/pila/pagos', async (req, res) => {
+  try {
+    const adminId = resolverAdminId(req);
+    const snap = await db.collection('pagos_prestaciones').where('userId', '==', adminId).get();
+    const pagos = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+      .filter(p => p.tipoPago === 'pila')
+      .map(p => {
+        const porPeriodo = {};
+        for (const a of (p.aplicaciones || [])) {
+          // Aportes: periodo = 'YYYY-MM'. Retención: 'desde a hasta' (empieza por YYYY-MM).
+          const k = String(a.periodo || '').slice(0, 7) || 'sin período';
+          porPeriodo[k] = porPeriodo[k] || { retencion: 0, patronal: 0 };
+          porPeriodo[k][a.concepto === 'seguridadSocial' ? 'patronal' : 'retencion'] += num(a.aplicar);
+        }
+        return {
+          id: p.id, egresoId: p.egresoId, numero: p.numero, fecha: p.fecha, monto: num(p.monto),
+          periodoPILA: p.periodoPILA || '', anulado: p.anulado === true,
+          aplicadoARetencion: num(p.aplicadoARetencion), aplicadoAProvision: num(p.aplicadoAProvision),
+          excedenteGasto: num(p.excedenteGasto), porPeriodo,
+        };
+      })
+      .sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+    res.json({ pagos });
+  } catch (e) {
+    console.error('GET pila/pagos:', e);
+    res.status(500).json({ error: 'Error al listar los pagos de la PILA' });
+  }
+});
+
+router.post('/pila/pagos/:egresoId/anular', async (req, res) => {
+  try {
+    if (req.user.role !== 'admin') return res.status(403).json({ error: 'Solo el admin puede anular pagos de la PILA' });
+    const adminId = resolverAdminId(req);
+    const motivo = String(req.body.motivo || '').trim();
+    if (motivo.length < 10) return res.status(400).json({ error: 'Escribí el motivo (mínimo 10 caracteres)' });
+    const verif = await verificarPin(req.user.uid || req.user.id, req.body.pin, 'anular_egreso');
+    if (!verif.ok) return res.status(403).json({ error: verif.error, codigo: verif.codigo });
+
+    const egresoRef = db.collection('egresos').doc(req.params.egresoId);
+    const egDoc = await egresoRef.get();
+    if (!egDoc.exists || egDoc.data().userId !== adminId) return res.status(404).json({ error: 'Pago no encontrado' });
+    const egreso = egDoc.data();
+    if (egreso.tipo !== 'pago_pila') return res.status(400).json({ error: 'Ese egreso no es un pago de PILA. Anulalo desde Egresos.' });
+    if (egreso.anulado === true || egreso.estado === 'ANULADO') return res.status(400).json({ error: 'Ese pago ya está anulado' });
+
+    const pagoSnap = await db.collection('pagos_prestaciones')
+      .where('userId', '==', adminId).where('egresoId', '==', req.params.egresoId).get();
+    const pagoDoc = pagoSnap.docs.find(d => d.data().anulado !== true);
+    const aplicaciones = pagoDoc ? (pagoDoc.data().aplicaciones || []) : [];
+    const monto = num(egreso.totalPagar) || num(egreso.monto);
+
+    // Todo en una transacción: si algo falla, no queda nada a medias.
+    await db.runTransaction(async (tx) => {
+      const lecturas = [];
+      for (const a of aplicaciones) {
+        const ref = a.comprobanteId
+          ? db.collection('egresos').doc(a.comprobanteId)
+          : db.collection('provisiones_prestaciones').doc(a.provisionId);
+        lecturas.push({ a, ref, doc: await tx.get(ref) });
+      }
+      const cajaRef = egreso.cajaId ? db.collection('cajas').doc(egreso.cajaId) : null;
+      const cajaDoc = cajaRef ? await tx.get(cajaRef) : null;
+
+      for (const { a, ref, doc } of lecturas) {
+        if (!doc.exists) continue;
+        const campo = a.comprobanteId ? 'aplicadoRetencionEmpleado' : 'aplicadoSeguridadSocial';
+        const nuevo = Math.max(0, num(doc.data()[campo]) - num(a.aplicar));
+        tx.update(ref, { [campo]: nuevo, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      }
+      tx.update(egresoRef, {
+        estado: 'ANULADO', anulado: true,
+        motivoAnulacion: motivo, anuladoPor: req.user.email,
+        anuladoEn: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      });
+      if (pagoDoc) {
+        tx.update(pagoDoc.ref, { anulado: true, motivoAnulacion: motivo, anuladoPor: req.user.email,
+                                 anuladoEn: new Date().toISOString() });
+      }
+      if (cajaDoc && cajaDoc.exists) {
+        tx.update(cajaRef, { saldo: admin.firestore.FieldValue.increment(monto),
+                             updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+        tx.set(db.collection('movimientos').doc(), {
+          userId: adminId, cajaId: egreso.cajaId, tipo: 'ingreso', monto,
+          concepto: `Anulación ${egreso.numero}: planilla PILA`, referencia: egreso.numero,
+          egresoId: req.params.egresoId, creadoPor: req.user.email,
+          createdAt: admin.firestore.FieldValue.serverTimestamp()
+        });
+      }
+    });
+
+    await registrarAuditoria({
+      accion: 'PAGO_PILA_ANULADO', modulo: 'prestaciones',
+      descripcion: `Pago de PILA ${egreso.numero} por ${fmt(monto)} anulado. Se revirtieron ${aplicaciones.length} aplicación(es) y el dinero volvió a la caja/banco. Motivo: ${motivo}`,
+      usuarioId: adminId, usuarioNombre: req.user.email, documento: egreso.numero,
+      datos: { egresoId: req.params.egresoId, monto, cajaId: egreso.cajaId, aplicaciones, motivo }
+    });
+
+    res.json({ ok: true, numero: egreso.numero, dineroReversado: monto,
+      mensaje: `Pago ${egreso.numero} anulado. ${fmt(monto)} volvieron a la caja/banco y el pendiente de la PILA quedó como antes del pago.` });
+  } catch (e) {
+    console.error('POST pila/pagos/anular:', e);
+    res.status(500).json({ error: e.message || 'Error al anular el pago de la PILA' });
   }
 });
 

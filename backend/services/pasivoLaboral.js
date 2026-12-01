@@ -379,7 +379,7 @@ function consolidarRetencionEmpleado(comprobantes = [], filtro = {}) {
   const porPeriodo = {};
 
   for (const c of comprobantes) {
-    if (c.esComprobanteNomina !== true || c.anulado === true) continue;
+    if (c.esComprobanteNomina !== true || c.anulado === true || c.estado === 'ANULADO') continue;
     if (filtro.empleadoId && c.empleadoId !== filtro.empleadoId) continue;
     const pn = c.periodoNomina || {};
     const periodo = pn.anio && pn.mes
@@ -418,9 +418,12 @@ function planificarAplicacionRetencion(comprobantes = [], monto, filtro = {}) {
   const aplicaciones = [];
 
   const candidatos = comprobantes
-    .filter(c => c.esComprobanteNomina === true && c.anulado !== true)
+    .filter(c => c.esComprobanteNomina === true && c.anulado !== true && c.estado !== 'ANULADO')
     .filter(c => c.causaRetencionEmpleado === true)
     .filter(c => !filtro.empleadoId || c.empleadoId === filtro.empleadoId)
+    // ✅ PILA-CAUSACION-002: el pago se aplica al período que la usuaria eligió,
+    // no al más viejo que encuentre (así se cruzaron agosto y septiembre).
+    .filter(c => !filtro.periodo || periodoDeComprobante(c) === filtro.periodo)
     .filter(c => num(c.retencionSeguridadSocial) - num(c.aplicadoRetencionEmpleado) > 0)
     .sort((a, b) => String(a.fecha || '').localeCompare(String(b.fecha || '')));
 
@@ -468,6 +471,7 @@ function planificarAplicacionSS(provisiones = [], monto, filtro = {}) {
     .filter(provisionVigente)
     .filter(p => p.causaSeguridadSocial === true)
     .filter(p => !filtro.empleadoId || p.empleadoId === filtro.empleadoId)
+    .filter(p => !filtro.periodo || periodoDeProvision(p) === filtro.periodo)
     .filter(p => num(p.totalSeguridadSocial) - num(p.aplicadoSeguridadSocial) > 0)
     .sort((a, b) => {
       const pa = a.periodo || `${a.anio}-${String(a.mes).padStart(2, '0')}`;
@@ -507,6 +511,95 @@ function planificarAplicacionSS(provisiones = [], monto, filtro = {}) {
   };
 }
 
+// ═════════════════════════════════════════════════════════════════════════════
+// ✅ PILA-CAUSACION-002 — la planilla vista POR PERÍODO
+// ─────────────────────────────────────────────────────────────────────────────
+// La PILA se paga una vez al mes por el mes anterior: retención al trabajador
+// (sale de los comprobantes de quincena) + aportes patronales (salen de la
+// provisión del mes). Antes el panel solo sumaba lo que estuviera marcado y
+// no decía por qué faltaba la parte patronal. Ahora cada período dice su estado:
+//
+//   listo              · retención y aportes causados: se puede pagar completo
+//   en_curso           · el mes no ha terminado: los aportes se causan al cierre
+//   sin_causar         · el mes terminó y no tiene provisión: hay que causarlo
+//   causado_sin_marca  · tiene provisión, pero sin la marca de seguridad social
+//                        (ruta retroactiva vieja o interruptor apagado)
+// ═════════════════════════════════════════════════════════════════════════════
+function periodoDeComprobante(c) {
+  const pn = c?.periodoNomina || {};
+  return pn.anio && pn.mes
+    ? `${pn.anio}-${String(pn.mes).padStart(2, '0')}`
+    : String(c?.fecha || '').slice(0, 7);
+}
+
+function periodoDeProvision(p) {
+  return p?.periodo || `${p?.anio}-${String(p?.mes).padStart(2, '0')}`;
+}
+
+/**
+ * Estado de la planilla por período. Función PURA.
+ * @param {Array} provisiones  docs de provisiones_prestaciones
+ * @param {Array} comprobantes egresos (comprobantes de nómina)
+ * @param {string} hoyISO      YYYY-MM-DD (Bogotá)
+ * @param {object} opciones    { soloPendientes = true, periodo }
+ */
+function resumenPeriodosPILA(provisiones = [], comprobantes = [], hoyISO = '', opciones = {}) {
+  const soloPendientes = opciones.soloPendientes !== false;
+  const mesActual = String(hoyISO).slice(0, 7);
+  const mapa = {};
+  const fila = (periodo) => mapa[periodo] || (mapa[periodo] = {
+    periodo,
+    retenido: 0, retencionPagada: 0, retencionSaldo: 0, comprobantes: 0,
+    patronalCausado: 0, patronalPagado: 0, patronalSaldo: 0,
+    patronalSinMarca: 0, provisionesSinMarca: 0, provisiones: 0,
+  });
+
+  for (const c of comprobantes) {
+    if (c.esComprobanteNomina !== true || c.anulado === true || c.estado === 'ANULADO') continue;
+    if (c.causaRetencionEmpleado !== true) continue;
+    const total = num(c.retencionSeguridadSocial);
+    if (total <= 0) continue;
+    const f = fila(periodoDeComprobante(c));
+    const apl = Math.min(num(c.aplicadoRetencionEmpleado), total);
+    f.retenido += total; f.retencionPagada += apl; f.retencionSaldo += total - apl; f.comprobantes += 1;
+  }
+
+  for (const p of provisiones) {
+    if (!provisionVigente(p)) continue;
+    const total = num(p.totalSeguridadSocial);
+    const per = periodoDeProvision(p);
+    if (soloPendientes && !mapa[per] && p.causaSeguridadSocial !== true) continue;
+    const f = fila(per);
+    f.provisiones += 1;
+    if (p.causaSeguridadSocial === true) {
+      const apl = Math.min(num(p.aplicadoSeguridadSocial), total);
+      f.patronalCausado += total; f.patronalPagado += apl; f.patronalSaldo += total - apl;
+    } else {
+      f.patronalSinMarca += total; f.provisionesSinMarca += 1;
+    }
+  }
+
+  const filas = Object.values(mapa).map(f => {
+    let estado = 'listo';
+    if (f.periodo >= mesActual) estado = 'en_curso';
+    else if (f.provisiones === 0) estado = 'sin_causar';
+    else if (f.provisionesSinMarca > 0) estado = 'causado_sin_marca';
+    return {
+      ...f, estado,
+      // Lo que hoy se puede descargar contra pasivo
+      saldoCausado: f.retencionSaldo + f.patronalSaldo,
+      // Lo que la planilla real debería valer una vez el mes quede completo
+      estimadoPlanilla: f.retencionSaldo + f.patronalSaldo + f.patronalSinMarca,
+    };
+  });
+
+  return filas
+    .filter(f => !opciones.periodo || f.periodo === opciones.periodo)
+    .filter(f => !soloPendientes || f.saldoCausado > 0 || f.estado !== 'listo')
+    .filter(f => !soloPendientes || f.retencionSaldo > 0 || f.patronalSaldo > 0 || f.patronalSinMarca > 0 || f.estado === 'sin_causar')
+    .sort((a, b) => a.periodo.localeCompare(b.periodo));
+}
+
 module.exports = {
   CONCEPTOS,
   ETIQUETAS,
@@ -516,6 +609,9 @@ module.exports = {
   planificarAplicacionSS,
   consolidarRetencionEmpleado,
   planificarAplicacionRetencion,
+  resumenPeriodosPILA,
+  periodoDeComprobante,
+  periodoDeProvision,
   valorCausado,
   valorAplicado,
   saldoProvision,
