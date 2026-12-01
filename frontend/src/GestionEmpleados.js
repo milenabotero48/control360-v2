@@ -480,6 +480,14 @@ function ModalNomina({ empleados, config, cajas, empresas, onGenerado, onCerrar 
   const [horas, setHoras] = useState({});
   const [otrosDevengados, setOtrosDev] = useState([]);
   const [otrasDeducciones, setOtrasDed] = useState([]);
+  // ✅ NOMINA-OTROS-001: solo viajan al backend las líneas con concepto y valor.
+  // Las filas a medio digitar se quedan en pantalla sin afectar el cálculo.
+  const limpiarLineas = (xs) => xs
+    .map(x => ({ ...x, concepto: String(x.concepto || '').trim(), valor: Number(x.valor) || 0 }))
+    .filter(x => x.concepto && x.valor > 0);
+  const otrosDevLimpios = limpiarLineas(otrosDevengados);
+  const otrasDedLimpias = limpiarLineas(otrasDeducciones);
+  const firmaOtros = JSON.stringify([otrosDevLimpios, otrasDedLimpias]);
   const [preview, setPreview] = useState(null);
   const [cargandoPreview, setCargando] = useState(false);
   const [pin, setPin] = useState('');
@@ -534,7 +542,7 @@ function ModalNomina({ empleados, config, cajas, empresas, onGenerado, onCerrar 
         const r = await axios.post(`${API}/empleados/nomina/preview`, {
           empleadoId: form.empleadoId, desde: form.desde, hasta: form.hasta,
           diasTrabajados: Number(form.diasTrabajados), horas,
-          otrosDevengados, otrasDeducciones
+          otrosDevengados: otrosDevLimpios, otrasDeducciones: otrasDedLimpias
         }, { headers: headers() });
         if (vivo) setPreview(r.data);
       } catch (e) {
@@ -543,7 +551,8 @@ function ModalNomina({ empleados, config, cajas, empresas, onGenerado, onCerrar 
       if (vivo) setCargando(false);
     }, 350);
     return () => { vivo = false; clearTimeout(t); };
-  }, [form.empleadoId, form.desde, form.hasta, form.diasTrabajados, horas, otrosDevengados, otrasDeducciones]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.empleadoId, form.desde, form.hasta, form.diasTrabajados, horas, firmaOtros]);
 
   const generar = async () => {
     if (!/^\d{4}$/.test(pin)) { setError('El PIN es de 4 dígitos'); return; }
@@ -556,7 +565,7 @@ function ModalNomina({ empleados, config, cajas, empresas, onGenerado, onCerrar 
     try {
       const r = await axios.post(`${API}/empleados/nomina/comprobante`, {
         ...form, diasTrabajados: Number(form.diasTrabajados),
-        horas, otrosDevengados, otrasDeducciones, pin,
+        horas, otrosDevengados: otrosDevLimpios, otrasDeducciones: otrasDedLimpias, pin,
         // ✅ NOMINA-CXP-001
         pagos: pagos.map(p => ({ cajaId: p.cajaId, formaPago: p.formaPago, monto: Number(p.monto) }))
       }, { headers: headers() });
@@ -682,6 +691,66 @@ function ModalNomina({ empleados, config, cajas, empresas, onGenerado, onCerrar 
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {/* ✅ NOMINA-OTROS-001 — otros devengados y otras deducciones.
+                  El backend ya los liquidaba y la colilla ya los imprime;
+                  faltaba dónde digitarlos. */}
+              {empleado && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(300px,1fr))', gap: 12, marginBottom: 14 }}>
+                  {[
+                    {
+                      titulo: 'Otros devengados', color: '#16a34a', bg: '#f0fdf4', borde: '#bbf7d0',
+                      ayuda: 'Bonificaciones, comisiones, honorarios adicionales. Marcá "Salarial" si cuenta para salud, pensión y prestaciones.',
+                      items: otrosDevengados, setItems: setOtrosDev, conSalarial: true,
+                      ejemplo: 'Ej: Bonificación por ventas'
+                    },
+                    {
+                      titulo: 'Otras deducciones', color: '#dc2626', bg: '#fef2f2', borde: '#fecaca',
+                      ayuda: 'Descuentos que no son adelantos: libranzas, embargos, daños, dotación no devuelta.',
+                      items: otrasDeducciones, setItems: setOtrasDed, conSalarial: false,
+                      ejemplo: 'Ej: Libranza banco'
+                    },
+                  ].map(L => (
+                    <div key={L.titulo} style={{ background: L.bg, border: `1px solid ${L.borde}`, borderRadius: 12, padding: 14 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <div style={{ fontSize: 11, fontWeight: 800, color: L.color, textTransform: 'uppercase', letterSpacing: '.05em' }}>
+                          {L.titulo}
+                        </div>
+                        <button type="button"
+                          style={{ background: 'white', border: `1px solid ${L.borde}`, color: L.color, borderRadius: 8, padding: '5px 10px', fontSize: 11.5, fontWeight: 700, cursor: 'pointer' }}
+                          onClick={() => L.setItems(xs => [...xs, { concepto: '', valor: '', ...(L.conSalarial ? { esSalarial: true } : {}) }])}>
+                          + Agregar
+                        </button>
+                      </div>
+                      <div style={{ fontSize: 10.5, color: '#64748b', margin: '4px 0 10px', lineHeight: 1.5 }}>{L.ayuda}</div>
+                      {L.items.length === 0 && (
+                        <div style={{ fontSize: 11.5, color: '#94a3b8' }}>Sin conceptos.</div>
+                      )}
+                      {L.items.map((it, i) => (
+                        <div key={i} style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 7, flexWrap: 'wrap' }}>
+                          <input style={{ ...S.input, flex: '2 1 150px', padding: '7px 9px' }} placeholder={L.ejemplo}
+                            value={it.concepto}
+                            onChange={e => L.setItems(xs => xs.map((x, j) => j === i ? { ...x, concepto: e.target.value } : x))} />
+                          <input type="number" min="0" style={{ ...S.input, flex: '1 1 100px', padding: '7px 9px' }} placeholder="Valor"
+                            value={it.valor}
+                            onChange={e => L.setItems(xs => xs.map((x, j) => j === i ? { ...x, valor: e.target.value } : x))} />
+                          {L.conSalarial && (
+                            <label style={{ fontSize: 11, color: '#475569', display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' }}
+                              title="Salarial: suma a la base de salud, pensión y prestaciones. No salarial: no la afecta.">
+                              <input type="checkbox" checked={it.esSalarial !== false}
+                                onChange={e => L.setItems(xs => xs.map((x, j) => j === i ? { ...x, esSalarial: e.target.checked } : x))} />
+                              Salarial
+                            </label>
+                          )}
+                          <button type="button" aria-label="Quitar"
+                            style={{ background: 'white', border: `1px solid ${L.borde}`, color: L.color, borderRadius: 8, width: 30, height: 30, cursor: 'pointer', fontWeight: 800 }}
+                            onClick={() => L.setItems(xs => xs.filter((_, j) => j !== i))}>×</button>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
                 </div>
               )}
 
