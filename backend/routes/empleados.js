@@ -433,11 +433,12 @@ router.get('/anticipos', async (req, res) => {
       if (e.anulado === true) return;
       if (e.esAnticipoNomina !== true) return;
       if (e.cruzadoEnNomina === true) return;
-      // ✅ NOMINA-ANULAR-COMPROBANTE-001: un adelanto pendiente de un período
-      // ANTERIOR también se descuenta (se liberó al anular un comprobante o
-      // quedó sin cruzar). Antes `fecha < desde` lo dejaba por fuera para
-      // siempre. Solo `hasta` limita. Un adelanto anulado nunca entra.
+      // ✅ NOMINA-ANULAR-COMPROBANTE-002: solo entran adelantos del período, MÁS
+      // los que se liberaron al anular un comprobante (`liberadoPorAnulacionDe`).
+      // Quitar el filtro `desde` del todo (versión 001) trajo adelantos viejos de
+      // meses que se liquidaron por fuera del sistema. Un adelanto anulado nunca entra.
       if (e.estado === 'ANULADO') return;
+      if (desde && e.fecha && e.fecha < desde && !e.liberadoPorAnulacionDe) return;
       if (hasta && e.fecha && e.fecha > hasta) return;
       if (empleadoId && e.empleadoId !== empleadoId) return;
 
@@ -850,11 +851,12 @@ router.post('/nomina/preview', async (req, res) => {
         const e = d.data();
         if (e.anulado === true || e.esAnticipoNomina !== true || e.cruzadoEnNomina === true) return;
         if (e.empleadoId !== empleadoId) return;
-        // ✅ NOMINA-ANULAR-COMPROBANTE-001: un adelanto pendiente de un período
-        // ANTERIOR también se descuenta (se liberó al anular un comprobante o
-        // quedó sin cruzar). Antes `fecha < desde` lo dejaba por fuera para
-        // siempre. Solo `hasta` limita. Un adelanto anulado nunca entra.
+        // ✅ NOMINA-ANULAR-COMPROBANTE-002: solo entran adelantos del período, MÁS
+        // los que se liberaron al anular un comprobante (`liberadoPorAnulacionDe`).
+        // Quitar el filtro `desde` del todo (versión 001) trajo adelantos viejos de
+        // meses que se liquidaron por fuera del sistema. Un adelanto anulado nunca entra.
         if (e.estado === 'ANULADO') return;
+        if (desde && e.fecha && e.fecha < desde && !e.liberadoPorAnulacionDe) return;
         if (hasta && e.fecha && e.fecha > hasta) return;
         anticipos.push({
           egresoId: d.id, numero: e.numero, fecha: e.fecha,
@@ -929,11 +931,12 @@ router.post('/nomina/comprobante', async (req, res) => {
       const e = d.data();
       if (e.anulado === true || e.esAnticipoNomina !== true || e.cruzadoEnNomina === true) return;
       if (e.empleadoId !== empleadoId) return;
-      // ✅ NOMINA-ANULAR-COMPROBANTE-001: un adelanto pendiente de un período
-      // ANTERIOR también se descuenta (se liberó al anular un comprobante o
-      // quedó sin cruzar). Antes `fecha < desde` lo dejaba por fuera para
-      // siempre. Solo `hasta` limita. Un adelanto anulado nunca entra.
+      // ✅ NOMINA-ANULAR-COMPROBANTE-002: solo entran adelantos del período, MÁS
+      // los que se liberaron al anular un comprobante (`liberadoPorAnulacionDe`).
+      // Quitar el filtro `desde` del todo (versión 001) trajo adelantos viejos de
+      // meses que se liquidaron por fuera del sistema. Un adelanto anulado nunca entra.
       if (e.estado === 'ANULADO') return;
+      if (desde && e.fecha && e.fecha < desde && !e.liberadoPorAnulacionDe) return;
       if (hasta && e.fecha && e.fecha > hasta) return;
       anticipos.push({
         egresoId: d.id, ref: d.ref, numero: e.numero, fecha: e.fecha,
