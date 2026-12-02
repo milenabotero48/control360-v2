@@ -42,7 +42,7 @@ const Tarjeta = ({ titulo, valor, sub, color = '#1a1a2e', bg = '#f9fafb', destac
   </div>
 );
 
-export default function ConsumoLucy() {
+export default function ConsumoLucy({ refrescar = 0 }) {
   const [mes, setMes] = useState(mesActualCO());
   const [data, setData] = useState(null);
   const [cargando, setCargando] = useState(true);
@@ -63,7 +63,8 @@ export default function ConsumoLucy() {
     setCargando(false);
   }, [mes]);
 
-  useEffect(() => { cargar(); }, [cargar]);
+  // LUCY-LECTURAS-008: se recarga al cambiar de mes o cuando el padre avisa (fin de corrida)
+  useEffect(() => { cargar(); }, [cargar, refrescar]);
 
   const clientes = useMemo(() => {
     const lista = data?.clientes || [];
@@ -82,7 +83,8 @@ export default function ConsumoLucy() {
       ['Llamadas realizadas (cobrables)', r.llamadasRealizadas],
       ['Contestaron', r.contestaron],
       ['No contestaron', r.noContestaron],
-      ['En curso sin reporte', r.enCurso],
+      ['   de ellas sin reporte del proveedor', r.sinReporte],
+      ['En curso (menos de 30 min)', r.enCurso],
       ['Clientes llamados', r.clientesLlamados],
       ['Clientes que contestaron', r.clientesQueContestaron],
       ['Minutos', r.minutos],
@@ -131,7 +133,7 @@ export default function ConsumoLucy() {
               <div style={{ background: '#f8fafc', borderRadius: 10, padding: '8px 12px', fontSize: 12.5, color: '#1f2937', marginBottom: 10 }}>
                 En <b>{mesBonito(data.mes)}</b>{data.esMesEnCurso ? ' (en curso)' : ''} se realizaron <b>{fmt(r.llamadasRealizadas)} llamadas</b>:
                 {' '}<b>{fmt(r.contestaron)}</b> contestaron ({r.pctContestaron}%) y <b>{fmt(r.noContestaron)}</b> no contestaron
-                {r.enCurso ? <> · {fmt(r.enCurso)} sin reporte aún</> : null}.
+                {r.enCurso ? <> · {fmt(r.enCurso)} en curso</> : null}.
                 {' '}Se llamaron <b>{fmt(r.clientesLlamados)} clientes</b> ({r.promedioLlamadasPorCliente} llamadas por cliente en promedio).
               </div>
 
@@ -139,7 +141,7 @@ export default function ConsumoLucy() {
                 <Tarjeta titulo="Llamadas realizadas" valor={fmt(r.llamadasRealizadas)} sub="base del cobro" color="#1e3a8a" bg="#eff6ff" destacada />
                 <Tarjeta titulo="Clientes llamados" valor={fmt(r.clientesLlamados)} sub={`${fmt(r.clientesQueContestaron)} contestaron`} />
                 <Tarjeta titulo="Contestaron" valor={fmt(r.contestaron)} sub={`${r.pctContestaron}% de las llamadas`} color="#15803d" bg="#f0fdf4" />
-                <Tarjeta titulo="No contestaron" valor={fmt(r.noContestaron)} color="#6b7280" bg="#f3f4f6" />
+                <Tarjeta titulo="No contestaron" valor={fmt(r.noContestaron)} sub={r.sinReporte ? `incluye ${fmt(r.sinReporte)} sin reporte del proveedor` : null} color="#6b7280" bg="#f3f4f6" />
                 <Tarjeta titulo="Cierres" valor={fmt(r.resultados.cerrada)} sub={`${fmt(r.resultados.reagendada)} reagendadas · ${fmt(r.resultados.escalado_asesor)} escaladas`} color="#15803d" bg="#dcfce7" />
                 <Tarjeta titulo="Minutos" valor={fmt(r.minutos)} sub="duración real" color="#7c3aed" bg="#f5f3ff" />
               </div>

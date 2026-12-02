@@ -229,7 +229,7 @@ const ModalEstadoCuenta = ({ cliente, cajas, formasPago, formasPagoConfig, empre
 
         <div style={s.modalBody}>
           {/* KPIs */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 12, marginBottom: 20 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 12, marginBottom: 20 }}>{/* RESP-MOVIL-001 */}
             <div style={s.kpi}><span style={s.kpiLabel}>Total pendiente</span><span style={{ ...s.kpiValor, color: '#dc2626' }}>{fmt(cliente.totalPendiente)}</span></div>
             <div style={s.kpi}><span style={s.kpiLabel}>Días vencido</span><span style={{ ...s.kpiValor, color: cliente.diasVencido >= 30 ? '#dc2626' : '#f59e0b' }}>{cliente.diasVencido} días</span></div>
             <div style={s.kpi}><span style={s.kpiLabel}>Órdenes</span><span style={s.kpiValor}>{cliente.ordenes?.length || 0}</span></div>
@@ -245,8 +245,8 @@ const ModalEstadoCuenta = ({ cliente, cajas, formasPago, formasPagoConfig, empre
             )}
           </div>
 
-          <div style={{ border: '1px solid #e5e7eb', borderRadius: 10, overflow: 'hidden', marginBottom: 16 }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <div style={{ border: '1px solid #e5e7eb', borderRadius: 10, overflowX: 'auto', marginBottom: 16 }}>{/* RESP-MOVIL-001 */}
+            <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 520 }}>
               <thead><tr style={{ background: '#f8fafc' }}>
                 <th style={{ ...s.th, width: 40 }}>
                   <input type="checkbox" checked={todasSeleccionadas} onChange={toggleTodas}
@@ -340,7 +340,7 @@ const ModalEstadoCuenta = ({ cliente, cajas, formasPago, formasPagoConfig, empre
                 )}
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 12 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12, marginBottom: 12 }}>{/* RESP-MOVIL-001 */}
                 <div style={s.campo}>
                   <label style={s.label}>Fecha de pago</label>
                   <input type="date" style={s.input} value={formPago.fechaPago}
@@ -482,8 +482,8 @@ const ModalCobranza = ({ cliente, onCobrar, onCerrar }) => {
 
           {/* Tabla de facturas */}
           <h4 style={s.seccionTitulo}>Facturas pendientes</h4>
-          <div style={{ border: '1px solid #e5e7eb', borderRadius: 10, overflow: 'hidden', marginBottom: 16 }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <div style={{ border: '1px solid #e5e7eb', borderRadius: 10, overflowX: 'auto', marginBottom: 16 }}>{/* RESP-MOVIL-001 */}
+            <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 520 }}>
               <thead>
                 <tr style={{ background: '#f8fafc' }}>
                   <th style={{ padding: '12px 14px', textAlign: 'left', fontSize: 12, fontWeight: 700, color: '#6b7280' }}>Seleccionar</th>
@@ -529,7 +529,7 @@ const ModalCobranza = ({ cliente, onCobrar, onCerrar }) => {
 
           {/* Resumen cobranza */}
           <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 10, padding: 16, marginBottom: 16 }}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 16 }}>{/* RESP-MOVIL-001 */}
               <div>
                 <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 4 }}>Total a cobrar</div>
                 <div style={{ fontSize: 22, fontWeight: 900, color: '#16a34a' }}>{fmt(totalACobrar)}</div>
@@ -1244,8 +1244,8 @@ const s = {
   modalHeader:  { padding: '20px 24px 16px', borderBottom: '1px solid #f3f4f6', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexShrink: 0 },
   modalTitulo:  { margin: 0, fontSize: 18, fontWeight: 700, color: '#111' },
   btnCerrar:    { background: '#f3f4f6', border: 'none', borderRadius: '50%', width: 32, height: 32, cursor: 'pointer', fontSize: 16, color: '#6b7280', flexShrink: 0 },
-  modalBody:    { padding: '20px 24px', overflow: 'auto', flex: 1 },
-  modalFooter:  { padding: '14px 24px', borderTop: '1px solid #f3f4f6', display: 'flex', justifyContent: 'flex-end', gap: 12, flexShrink: 0 },
+  modalBody:    { padding: 'clamp(14px, 4vw, 24px)', overflow: 'auto', flex: 1 }, /* RESP-MOVIL-001 */
+  modalFooter:  { padding: '14px 24px', borderTop: '1px solid #f3f4f6', display: 'flex', justifyContent: 'flex-end', gap: 12, flexShrink: 0, flexWrap: 'wrap' }, /* RESP-MOVIL-001 */
   btnCancelar:  { padding: '10px 24px', background: '#f3f4f6', color: '#374151', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 600 },
 
   campo:        { display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 12 },

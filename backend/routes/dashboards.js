@@ -9,6 +9,37 @@ const { Timestamp } = require('firebase-admin').firestore;
 const { pagoPendienteValidacion } = require('../services/validacionPagos');
 
 // ═════════════════════════════════════════════════════════════════════════════
+// ✅ LECTURAS-001 (2026-12-02) — caché para el refresco AUTOMÁTICO
+// Taller, Tesorería, Comercial y Mensajero leen todas las órdenes del tenant
+// en cada respuesta. Con refresco cada 15–30 s y varias pantallas abiertas,
+// eran millones de lecturas al día (.select() baja el peso, NO las lecturas:
+// Firestore cobra por documento leído).
+//  · Peticiones con ?auto=1 (el temporizador de la pantalla) reciben la
+//    respuesta cacheada hasta TTL, compartida entre usuarios del mismo tenant.
+//  · Peticiones SIN auto (entrar a la pantalla, después de una acción, botón
+//    actualizar) calculan en vivo y renuevan el caché → nadie ve datos viejos
+//    después de trabajar.
+// ═════════════════════════════════════════════════════════════════════════════
+const CACHE_AUTO = new Map(); // clave → { data, exp }
+const TTL_AUTO_MS = 90 * 1000;
+const cacheAuto = (nombre) => (req, res, next) => {
+  const adminId = req.adminId || req.user?.uid || req.user?.id;
+  const clave = `${nombre}|${adminId}|${JSON.stringify(req.params || {})}`;
+  if (req.query.auto === '1') {
+    const c = CACHE_AUTO.get(clave);
+    if (c && c.exp > Date.now()) return res.json(c.data);
+  }
+  const json = res.json.bind(res);
+  res.json = (data) => {
+    if (res.statusCode < 400) CACHE_AUTO.set(clave, { data, exp: Date.now() + TTL_AUTO_MS });
+    return json(data);
+  };
+  next();
+};
+// Limpieza de entradas vencidas para que el Map no crezca sin control.
+setInterval(() => { const t = Date.now(); for (const [k, v] of CACHE_AUTO) if (v.exp < t) CACHE_AUTO.delete(k); }, 10 * 60 * 1000).unref();
+
+// ═════════════════════════════════════════════════════════════════════════════
 // Control360 v2 — Dashboards (Ola 2)
 // ─────────────────────────────────────────────────────────────────────────────
 // Endpoints agregados por rol. Cada uno hace TODAS las consultas necesarias
@@ -427,7 +458,7 @@ router.get('/admin', async (req, res) => {
 // ═════════════════════════════════════════════════════════════════════════════
 // GET /api/dashboards/tesoreria
 // ─────────────────────────────────────────────────────────────────────────────
-router.get('/tesoreria', async (req, res) => {
+router.get('/tesoreria', cacheAuto('tesoreria'), async (req, res) => {
   const warnings = [];
   const adminId = req.adminId || req.user.uid || req.user.id;
   const hoy = rangoHoyCO();
@@ -532,7 +563,7 @@ router.get('/tesoreria', async (req, res) => {
 // ═════════════════════════════════════════════════════════════════════════════
 // GET /api/dashboards/mensajero/:mensajeroId
 // ─────────────────────────────────────────────────────────────────────────────
-router.get('/mensajero/:mensajeroId', async (req, res) => {
+router.get('/mensajero/:mensajeroId', cacheAuto('mensajero'), async (req, res) => {
   const warnings = [];
   const { mensajeroId } = req.params;
   // ✅ FIX TENANT-ADMINID-001 (2026-07-01): la query filtraba SOLO por
@@ -646,7 +677,7 @@ router.get('/mensajero/:mensajeroId', async (req, res) => {
 // ═════════════════════════════════════════════════════════════════════════════
 // GET /api/dashboards/taller
 // ─────────────────────────────────────────────────────────────────────────────
-router.get('/taller', async (req, res) => {
+router.get('/taller', cacheAuto('taller'), async (req, res) => {
   const warnings = [];
   const adminId = req.adminId || req.user.uid || req.user.id;
   const hoy = rangoHoyCO();
@@ -737,7 +768,7 @@ router.get('/taller', async (req, res) => {
 // ═════════════════════════════════════════════════════════════════════════════
 // GET /api/dashboards/comercial/:comercialId
 // ─────────────────────────────────────────────────────────────────────────────
-router.get('/comercial/:comercialId', async (req, res) => {
+router.get('/comercial/:comercialId', cacheAuto('comercial'), async (req, res) => {
   const warnings = [];
   const { comercialId } = req.params;
   const adminId = req.adminId || req.user.uid || req.user.id;

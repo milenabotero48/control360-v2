@@ -281,27 +281,64 @@ routerPublico.post('/webhook', async (req, res) => {
 // No expone costos internos del proveedor — solo visibles para SuperAdmin.
 // ─────────────────────────────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
+  // ✅ LUCY-LECTURAS-008 (2026-12-02): antes leía hasta 1.000 registros CON
+  // transcripción en cada refresco (cada 10 s durante una corrida). Ahora trae
+  // las últimas N (por defecto 50, máx. 200), ordenadas en Firestore, SIN
+  // transcripción ni resumen IA: esos se piden al abrir el detalle.
+  // Índices: adminId ASC + createdAt DESC; adminId + resultado + createdAt DESC.
+  // Sin índice cae al camino anterior (lee el tenant y filtra en memoria).
   try {
     const adminId = getAdminId(req);
-    const { mes, resultado } = req.query;
+    const { resultado } = req.query;
+    const limite = Math.min(Math.max(parseInt(req.query.limite, 10) || 50, 1), 200);
 
-    const snap = await db.collection('llamadas_ia').where('adminId', '==', adminId).limit(1000).get();
-
-    let lista = snap.docs.map(d => {
+    const liviano = (d) => {
       const data = { id: d.id, ...d.data() };
       delete data.costoVapiUSD;         // legado Vapi
       delete data.costoCreditosEleven;  // costo interno ElevenLabs
+      delete data.transcripcion;        // LUCY-LECTURAS-008: se pide en el detalle
       return data;
-    });
+    };
 
-    if (mes) lista = lista.filter(l => (l.mesVencimiento || '').startsWith(mes));
-    if (resultado) lista = lista.filter(l => l.resultado === resultado);
-
-    lista.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
-
+    let lista;
+    try {
+      let q = db.collection('llamadas_ia').where('adminId', '==', adminId);
+      if (resultado) q = q.where('resultado', '==', resultado);
+      const snap = await q.orderBy('createdAt', 'desc').limit(limite).get();
+      lista = snap.docs.map(liviano);
+    } catch (e) {
+      if (!(e.code === 9 || /index/i.test(e.message || ''))) throw e;
+      console.warn(`[LUCY-LECTURAS-008] Falta índice llamadas_ia adminId${resultado ? '+resultado' : ''}+createdAt DESC — camino lento. Crear con el enlace de Firestore.`);
+      const snap = await db.collection('llamadas_ia').where('adminId', '==', adminId).get();
+      lista = snap.docs.map(liviano)
+        .filter(l => !resultado || l.resultado === resultado)
+        .sort((a, b) => (b.createdAt?._seconds || b.createdAt?.seconds || 0) - (a.createdAt?._seconds || a.createdAt?.seconds || 0))
+        .slice(0, limite);
+    }
     return res.json(lista);
   } catch (err) {
     console.error('GET /llamadas-ia:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ✅ LUCY-LECTURAS-008 — GET /api/llamadas-ia/registro/:id
+// Detalle de UNA llamada con transcripción (1 lectura, al abrir el modal).
+// ─────────────────────────────────────────────────────────────────────────────
+router.get('/registro/:id', async (req, res) => {
+  try {
+    const adminId = getAdminId(req);
+    const doc = await db.collection('llamadas_ia').doc(req.params.id).get();
+    if (!doc.exists) return res.status(404).json({ error: 'No encontrada' });
+    const data = { id: doc.id, ...doc.data() };
+    if (data.adminId !== adminId && !(await esSuperAdmin(req))) {
+      return res.status(404).json({ error: 'No encontrada' }); // multi-tenant: no se revela que existe
+    }
+    delete data.costoVapiUSD;
+    delete data.costoCreditosEleven;
+    return res.json(data);
+  } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });

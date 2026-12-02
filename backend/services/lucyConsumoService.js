@@ -29,6 +29,13 @@ const OFFSET_CO_MS = 5 * 3600 * 1000; // Colombia UTC-5, sin horario de verano
 // Resultados en los que una persona SÍ atendió la llamada.
 const CONTESTADAS = ['cerrada', 'reagendada', 'inactivo_cliente', 'escalado_asesor', 'no_interesado'];
 
+// ✅ LUCY-CONSUMO-002: una llamada lanzada que a los 30 min no tiene reporte
+// del proveedor no fue atendida. ElevenLabs solo envía el webhook cuando la
+// llamada conecta; si nadie contesta, el registro queda 'en_curso' para
+// siempre. Si alguien hubiera atendido, el webhook o la herramienta de cierre
+// ya habrían fijado el resultado.
+const MIN_SIN_REPORTE = 30;
+
 const mesActualCO = () => new Date(Date.now() - OFFSET_CO_MS).toISOString().slice(0, 7);
 
 /** 'YYYY-MM' válido o el mes en curso. */
@@ -70,12 +77,13 @@ async function leerLlamadasDelMes(adminId, desde, hasta) {
       .where('adminId', '==', adminId)
       .where('createdAt', '>=', admin.firestore.Timestamp.fromDate(desde))
       .where('createdAt', '<', admin.firestore.Timestamp.fromDate(hasta))
+      .orderBy('createdAt', 'desc')   // LUCY-LECTURAS-008: mismo índice que la lista (adminId + createdAt DESC)
       .get();
     return snap.docs.map(d => ({ id: d.id, ...d.data() }));
   } catch (e) {
     const sinIndice = e.code === 9 || /index/i.test(e.message || '');
     if (!sinIndice) throw e;
-    console.warn('[LUCY-CONSUMO-001] Falta índice llamadas_ia adminId+createdAt — se filtra en memoria. Crear el índice con el enlace que imprime Firestore.');
+    console.warn('[LUCY-CONSUMO-001] Falta índice llamadas_ia adminId+createdAt DESC — se filtra en memoria. Crear el índice con el enlace que imprime Firestore.');
     const snap = await db.collection('llamadas_ia').where('adminId', '==', adminId).get();
     return snap.docs
       .map(d => ({ id: d.id, ...d.data() }))
@@ -119,7 +127,8 @@ async function obtenerConsumoMes(adminId, mesEntrada, { conDetalle = true } = {}
     llamadasRealizadas: realizadas.length,   // ← base del cobro
     contestaron: 0,
     noContestaron: 0,
-    enCurso: 0,                              // lanzadas sin reporte del proveedor todavía
+    enCurso: 0,                              // lanzadas hace < 30 min, aún sin reporte
+    sinReporte: 0,                           // LUCY-CONSUMO-002: incluidas en noContestaron
     clientesLlamados: 0,
     clientesQueContestaron: 0,
     minutos: 0,
@@ -131,10 +140,16 @@ async function obtenerConsumoMes(adminId, mesEntrada, { conDetalle = true } = {}
   const porCliente = new Map();
   let segundos = 0;
 
+  const limiteReporte = Date.now() - MIN_SIN_REPORTE * 60 * 1000;
   for (const l of realizadas) {
     const contesto = CONTESTADAS.includes(l.resultado);
+    // LUCY-CONSUMO-002: sin resultado y vieja → no contestó (sin reporte)
+    if (!l.resultado) {
+      const f = aFecha(l.createdAt);
+      if (f && f.getTime() < limiteReporte) { l.resultado = 'sin_respuesta'; l._sinReporte = true; }
+    }
     if (contesto) resumen.contestaron++;
-    else if (l.resultado === 'sin_respuesta') resumen.noContestaron++;
+    else if (l.resultado === 'sin_respuesta') { resumen.noContestaron++; if (l._sinReporte) resumen.sinReporte++; }
     else resumen.enCurso++;
     if (l.resultado && resumen.resultados[l.resultado] !== undefined) resumen.resultados[l.resultado]++;
     segundos += Number(l.duracionSegundos) || 0;
@@ -151,6 +166,7 @@ async function obtenerConsumoMes(adminId, mesEntrada, { conDetalle = true } = {}
       fecha: f ? f.toISOString() : null,
       ...(f ? fechaCO(f) : { dia: '', hora: '' }),
       resultado: l.resultado || (l.estado === 'en_curso' ? 'en_curso' : ''),
+      sinReporte: !!l._sinReporte,   // LUCY-CONSUMO-002
       contesto,
       duracionSegundos: Number(l.duracionSegundos) || 0,
       intento: l.intento || null,

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 import PanelAlertasInteligentes from './PanelAlertasInteligentes'; // Ola 3 Bloque 3
 import ValidacionPagosLote from './ValidacionPagosLote'; // ✅ PAGO-LOTE-004
+import { iniciarRefrescoAuto, sufijoAuto } from './utils/refrescoAuto';   // LECTURAS-001
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 
@@ -56,9 +57,9 @@ const DashboardTesoreria = ({ user }) => {
 
   const token = localStorage.getItem('token');
 
-  const cargar = useCallback(async () => {
+  const cargar = useCallback(async (opts) => {   // LECTURAS-001: opts.auto = temporizador
     try {
-      const r = await axios.get(`${API}/dashboards/tesoreria`, {
+      const r = await axios.get(`${API}/dashboards/tesoreria${sufijoAuto(opts)}`, {
         headers: { Authorization: `Bearer ${token}` }
       });
       setData(r.data);
@@ -72,8 +73,8 @@ const DashboardTesoreria = ({ user }) => {
 
   useEffect(() => {
     cargar();
-    const t = setInterval(cargar, 20000); // refresco cada 20s
-    return () => clearInterval(t);
+    // LECTURAS-001: antes cada 15–30 s aunque la pestaña estuviera oculta
+    return iniciarRefrescoAuto(cargar, 2 * 60 * 1000);
   }, [cargar]);
 
   if (loading) return <div style={{ textAlign: 'center', padding: 60, color: '#9ca3af' }}>Cargando tesorería...</div>;

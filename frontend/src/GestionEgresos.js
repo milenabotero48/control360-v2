@@ -304,7 +304,7 @@ const comprimirImagen = (file, maxWidth, quality) => {
     label:      { fontSize: 13, fontWeight: 700, color: '#374151', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end' },
     sub:        { fontSize: 11, fontWeight: 400, color: '#9ca3af' },
     input:      { padding: '10px 14px', border: '2px solid #e5e7eb', borderRadius: 8, fontSize: 14, outline: 'none', fontFamily: 'inherit', width: '100%', boxSizing: 'border-box' },
-    fila2:      { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 },
+    fila2:      { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12 }, /* RESP-MOVIL-001 */
     resumen:    { padding: 14, borderRadius: 8, background: '#f9fafb', display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 },
     resumRow:   { display: 'flex', justifyContent: 'space-between' },
     resumTotal: { display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: 15, paddingTop: 8, borderTop: '1px dashed #d1d5db' },
@@ -972,7 +972,7 @@ function ModalEgreso({ egreso, empresas, cajas, formasPago, formasPagoConfig, ca
               </select>
 
               {productosCompra.length > 0 && (
-                <div style={{ marginTop: 10, border: '1px solid #e5e7eb', borderRadius: 8, overflow: 'hidden' }}>
+                <div style={{ marginTop: 10, border: '1px solid #e5e7eb', borderRadius: 8, overflowX: 'auto' }}>{/* RESP-MOVIL-001 */}
                   <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                     <thead>
                       <tr style={{ background: '#f8fafc' }}>
@@ -2210,7 +2210,7 @@ function ModalEditarPagado({ egreso, onSave, onClose, categoriasList = [], categ
                 <div style={{ fontSize: 11, fontWeight: 800, color: '#475569', marginBottom: 10, textTransform: 'uppercase', letterSpacing: '.04em' }}>
                   Valores
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10, marginBottom: 10 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: 10, marginBottom: 10 }}>{/* RESP-MOVIL-001 */}
                   <div style={{ ...S.field, marginBottom: 0 }}>
                     <label style={S.label}>Base</label>
                     <input type="number" style={S.input} value={form.monto ?? ''} onChange={e => set('monto', e.target.value)} />
@@ -2762,7 +2762,7 @@ export default function GestionEgresos({ user, onNavegar }) {
           <h2 style={S.pageTitle}>📤 Egresos</h2>
           <p style={S.pageSubtitle}>Gastos operativos · IVA descontable · Retenciones · Auditoría</p>
         </div>
-        <div style={{ display: 'flex', gap: 10 }}>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>{/* RESP-MOVIL-001 */}
           <button onClick={() => exportarExcel(egresosFiltered.map(e => ({
             ...e,
             // Campos derivados para el Excel — se calculan acá porque el
@@ -2797,10 +2797,10 @@ export default function GestionEgresos({ user, onNavegar }) {
       </div>
 
       {/* ── Pestañas (Ola 2) ──────────────────────────────────────────────────── */}
-      <div style={{ display: 'flex', gap: 4, marginBottom: 20, borderBottom: '2px solid #e5e7eb' }}>
+      <div style={{ display: 'flex', gap: 4, marginBottom: 20, borderBottom: '2px solid #e5e7eb', overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}>{/* RESP-MOVIL-001 */}
         <button onClick={() => setTab('todos')}
           style={{
-            padding: '10px 24px', background: 'none', border: 'none', cursor: 'pointer',
+            padding: '10px 24px', background: 'none', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0,
             fontSize: 14, fontWeight: 600,
             color: tab === 'todos' ? '#7c3aed' : '#6b7280',
             borderBottom: tab === 'todos' ? '2px solid #7c3aed' : '2px solid transparent',
@@ -2814,7 +2814,7 @@ export default function GestionEgresos({ user, onNavegar }) {
             analizar. El análisis está a un clic, no en el camino. */}
         <button onClick={() => setTab('analisis')}
           style={{
-            padding: '10px 24px', background: 'none', border: 'none', cursor: 'pointer',
+            padding: '10px 24px', background: 'none', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0,
             fontSize: 14, fontWeight: 600,
             color: tab === 'analisis' ? '#4f46e5' : '#6b7280',
             borderBottom: tab === 'analisis' ? '2px solid #4f46e5' : '2px solid transparent',
@@ -2828,7 +2828,7 @@ export default function GestionEgresos({ user, onNavegar }) {
             de resultados de ese mes no es confiable todavía. */}
         <button onClick={() => setTab('calidad')}
           style={{
-            padding: '10px 24px', background: 'none', border: 'none', cursor: 'pointer',
+            padding: '10px 24px', background: 'none', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0,
             fontSize: 14, fontWeight: 600,
             color: tab === 'calidad' ? '#dc2626' : '#6b7280',
             borderBottom: tab === 'calidad' ? '2px solid #dc2626' : '2px solid transparent',
@@ -2846,7 +2846,7 @@ export default function GestionEgresos({ user, onNavegar }) {
 
         <button onClick={() => setTab('provisionales')}
           style={{
-            padding: '10px 24px', background: 'none', border: 'none', cursor: 'pointer',
+            padding: '10px 24px', background: 'none', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0,
             fontSize: 14, fontWeight: 600,
             color: tab === 'provisionales' ? '#d97706' : '#6b7280',
             borderBottom: tab === 'provisionales' ? '2px solid #d97706' : '2px solid transparent',
@@ -3087,8 +3087,8 @@ export default function GestionEgresos({ user, onNavegar }) {
                 <div style={{ fontSize: 13, marginTop: 6 }}>Todos los mandados han sido cuadrados.</div>
               </div>
             ) : (
-              <div style={{ background: '#fff', borderRadius: 12, overflow: 'hidden', boxShadow: '0 2px 8px rgba(0,0,0,0.08)' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <div style={{ background: '#fff', borderRadius: 12, overflowX: 'auto', boxShadow: '0 2px 8px rgba(0,0,0,0.08)' }}>{/* RESP-MOVIL-001 */}
+                <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 560 }}>
                   <thead>
                     <tr style={{ background: '#f9fafb' }}>
                       {['Fecha', 'N° Egreso', 'OI', 'Mensajero', 'Concepto', 'Entregado', 'Caja', 'Acción'].map(h =>
@@ -3523,7 +3523,7 @@ export default function GestionEgresos({ user, onNavegar }) {
 
 const S = {
   page: { padding: '24px 32px', maxWidth: 1400, margin: '0 auto' },
-  pageHeader: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 24 },
+  pageHeader: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 24, flexWrap: 'wrap', gap: 12 }, /* RESP-MOVIL-001 */
   pageTitle: { margin: 0, fontSize: 26, fontWeight: 800, color: '#1e293b' },
   pageSubtitle: { margin: '4px 0 0', fontSize: 13, color: '#64748b' },
   kpiCard: { background: '#fff', borderRadius: 12, padding: '16px 20px', boxShadow: '0 1px 4px rgba(0,0,0,0.07)' },
@@ -3547,7 +3547,7 @@ const S = {
   modalTitle: { margin: 0, fontSize: 18, fontWeight: 800, color: '#1e293b' },
   closeBtn: { background: 'none', border: 'none', fontSize: 20, cursor: 'pointer', color: '#94a3b8', padding: 4 },
   modalBody: { padding: '16px 24px' },
-  modalFooter: { padding: '0 24px 20px', display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 12 },
+  modalFooter: { padding: '0 24px 20px', display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 12, flexWrap: 'wrap' }, /* RESP-MOVIL-001 */
   row2: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 14 },
   field: { display: 'flex', flexDirection: 'column', gap: 5, marginBottom: 14 },
   label: { fontSize: 12, fontWeight: 700, color: '#374151' },

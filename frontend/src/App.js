@@ -39,6 +39,7 @@ import GestionVencimientos from './GestionVencimientos'; // Módulo vencimientos
 // ✅ NOVEDADES-001: canal de anuncios a suscriptores + calendario laboral
 import { CampanaNovedades, BannerNovedad, PanelNovedades } from './Novedades';
 import Onboarding from './Onboarding'; // Bienvenida nuevos suscriptores
+import { iniciarRefrescoAuto } from './utils/refrescoAuto';   // LECTURAS-001
 
 // ─── NAV POR GRUPOS Y ROL ────────────────────────────────────────────────────
 // ─── MAPA COMPLETO DE MÓDULOS ─────────────────────────────────────────────────
@@ -317,23 +318,20 @@ export default function AppRoot() {
   useEffect(() => {
     if (!user) return;
     const token = localStorage.getItem('token');
+    // ✅ LECTURAS-001 / SEG-TENANT-CXC-001: antes descargaba TODAS las gestiones
+    // de cobranza (de todas las empresas) cada 60 s en todas las páginas, para
+    // contarlas en el navegador. Ahora el servidor devuelve solo el número,
+    // filtrado por empresa y cacheado; aquí se consulta cada 10 min y solo con
+    // la pestaña visible.
     const cargarAlertas = async () => {
       try {
-        const res = await fetch(`${process.env.REACT_APP_API_URL || 'http://localhost:5000/api'}/cxc/gestiones/todas`, { headers: { Authorization: `Bearer ${token}` } });
-        const gestiones = await res.json();
-        const hoyStr = new Date().toISOString().split('T')[0];
-        const porCliente = {};
-        (Array.isArray(gestiones) ? gestiones : []).forEach(g => {
-          if (!g.proximoSeguimiento) return;
-          if (!porCliente[g.clienteId] || g.proximoSeguimiento > porCliente[g.clienteId].proximoSeguimiento) porCliente[g.clienteId] = g;
-        });
-        const count = Object.values(porCliente).filter(g => g.proximoSeguimiento <= hoyStr).length;
-        setAlertasCxC(count);
+        const res = await fetch(`${process.env.REACT_APP_API_URL || 'http://localhost:5000/api'}/cxc/alertas/contador`, { headers: { Authorization: `Bearer ${token}` } });
+        const d = await res.json();
+        setAlertasCxC(Number(d?.vencidos) || 0);
       } catch { setAlertasCxC(0); }
     };
     cargarAlertas();
-    const interval = setInterval(cargarAlertas, 60000);
-    return () => clearInterval(interval);
+    return iniciarRefrescoAuto(cargarAlertas, 10 * 60 * 1000);
   }, [user]);
 
   const handleLoginSuccess = (userData) => {

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
+import { iniciarRefrescoAuto, sufijoAuto } from './utils/refrescoAuto';   // LECTURAS-001
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 
@@ -124,10 +125,10 @@ const DashboardComercial = ({ user }) => {
   const token = localStorage.getItem('token');
   const comercialId = user?.id || user?.uid;
 
-  const cargar = useCallback(async () => {
+  const cargar = useCallback(async (opts) => {   // LECTURAS-001: opts.auto = temporizador
     if (!comercialId) return;
     try {
-      const r = await axios.get(`${API}/dashboards/comercial/${comercialId}`, {
+      const r = await axios.get(`${API}/dashboards/comercial/${comercialId}${sufijoAuto(opts)}`, {
         headers: { Authorization: `Bearer ${token}` }
       });
       setData(r.data);
@@ -141,8 +142,8 @@ const DashboardComercial = ({ user }) => {
 
   useEffect(() => {
     cargar();
-    const t = setInterval(cargar, 30000);
-    return () => clearInterval(t);
+    // LECTURAS-001: antes cada 15–30 s aunque la pestaña estuviera oculta
+    return iniciarRefrescoAuto(cargar, 3 * 60 * 1000);
   }, [cargar]);
 
   const guardarMeta = (m) => {

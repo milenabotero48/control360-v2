@@ -15,7 +15,7 @@
 // Solo visible para rol admin (los sub-usuarios ven la lista).
 // ============================================================
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import ConsumoLucy from './ConsumoLucy';   // ✅ LUCY-CONSUMO-001
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
@@ -81,7 +81,8 @@ const OPCIONES_PAQUETE = [
 
 export default function LlamadasIA({ user, onNavegar }) {
   const [lista, setLista] = useState([]);
-  const [resumen, setResumen] = useState(null);
+  // LUCY-LECTURAS-008: se quitó `resumen` (tarjetas históricas repetidas con Consumo del mes)
+  const [consumoKey, setConsumoKey] = useState(0);   // refresca ConsumoLucy al terminar una corrida
   const [cargando, setCargando] = useState(true);
   const [activa, setActiva] = useState(null);
   const [config, setConfig] = useState(null); // { topeMinutosMes, minutosConsumidosMes }
@@ -113,28 +114,56 @@ export default function LlamadasIA({ user, onNavegar }) {
     setTimeout(() => setAviso(null), 6000);
   };
 
-  const cargar = useCallback(async () => {
-    setCargando(true);
+  // ✅ LUCY-LECTURAS-008 (2026-12-02): la carga se parte en dos.
+  //  · cargarEstado: corrida, config y programadas — pocas lecturas; es lo
+  //    único que se refresca cada 10 s mientras Lucy llama.
+  //  · cargarLista: últimas 50 llamadas sin transcripción — al entrar, al
+  //    cambiar el filtro, al terminar la corrida o con el botón Actualizar.
+  // Antes cada refresco leía ~3.600 documentos (histórico + lista de 1.000
+  // con transcripciones): ≈1,3 millones de lecturas por hora de corrida.
+  const cargarEstado = useCallback(async () => {
     try {
-      const [r1, r2, r3, r4, r5] = await Promise.all([
-        fetch(`${API}/llamadas-ia/resumen`, { headers: authHeaders() }),
-        fetch(`${API}/llamadas-ia`, { headers: authHeaders() }),
+      const [r3, r4, r5] = await Promise.all([
         fetch(`${API}/llamadas-ia/config`, { headers: authHeaders() }),
         fetch(`${API}/llamadas-ia/programadas`, { headers: authHeaders() }),
         fetch(`${API}/llamadas-ia/corrida`, { headers: authHeaders() }),
       ]);
-      const [res, lst, cfg, prog, cor] = await Promise.all([r1.json(), r2.json(), r3.json(), r4.json(), r5.json()]);
-      setResumen(res);
-      setLista(Array.isArray(lst) ? lst : []);
+      const [cfg, prog, cor] = await Promise.all([r3.json(), r4.json(), r5.json()]);
       setActiva(!!cfg?.activo);
       setConfig(cfg);
       setProgramadas(Array.isArray(prog) ? prog.filter(p => p.estado === 'pendiente') : []);
       setCorrida(cor && cor.estado !== 'ninguna' ? cor : null);
     } catch (e) { console.error(e); }
-    setCargando(false);
   }, []);
 
-  useEffect(() => { cargar(); }, [cargar]);
+  const cargarLista = useCallback(async () => {
+    try {
+      const qs = new URLSearchParams({ limite: '50' });
+      if (filtroResultado) qs.set('resultado', filtroResultado);
+      const r = await fetch(`${API}/llamadas-ia?${qs}`, { headers: authHeaders() });
+      const lst = await r.json();
+      setLista(Array.isArray(lst) ? lst : []);
+    } catch (e) { console.error(e); }
+  }, [filtroResultado]);
+
+  const cargar = useCallback(async () => {
+    setCargando(true);
+    await Promise.all([cargarEstado(), cargarLista()]);
+    setConsumoKey(k => k + 1);
+    setCargando(false);
+  }, [cargarEstado, cargarLista]);
+
+  useEffect(() => { cargarEstado(); }, [cargarEstado]);
+  useEffect(() => { setCargando(true); cargarLista().finally(() => setCargando(false)); }, [cargarLista]);
+
+  // LUCY-LECTURAS-008: el detalle (con transcripción) se pide al abrirlo — 1 lectura.
+  const abrirDetalle = async (reg) => {
+    setDetalle(reg);
+    try {
+      const r = await fetch(`${API}/llamadas-ia/registro/${reg.id}`, { headers: authHeaders() });
+      if (r.ok) { const full = await r.json(); setDetalle(d => (d && d.id === reg.id ? full : d)); }
+    } catch (e) { console.error(e); }
+  };
 
   // ✅ LUCY-ASINCRONO-001: mientras Lucy esté llamando, la pantalla se refresca
   // sola cada 10 s. Así se ve a quién está llamando en este momento sin que
@@ -142,8 +171,16 @@ export default function LlamadasIA({ user, onNavegar }) {
   // solo — no queda consultando la API para siempre.
   useEffect(() => {
     if (corrida?.estado !== 'en_curso') return;
-    const t = setInterval(() => { cargar(); }, 10000);
+    // LUCY-LECTURAS-008: durante la corrida solo se refresca el estado liviano.
+    const t = setInterval(() => { cargarEstado(); }, 10000);
     return () => clearInterval(t);
+  }, [corrida?.estado, cargarEstado]);
+
+  // LUCY-LECTURAS-008: cuando la corrida termina se recarga lista y consumo UNA vez.
+  const estadoPrevio = useRef(corrida?.estado);
+  useEffect(() => {
+    if (estadoPrevio.current === 'en_curso' && corrida?.estado !== 'en_curso') cargar();
+    estadoPrevio.current = corrida?.estado;
   }, [corrida?.estado, cargar]);
 
   // ─── Acciones de operación (FIX LUCY-ELEVEN-004) ───────────────────────────
@@ -302,9 +339,7 @@ export default function LlamadasIA({ user, onNavegar }) {
     setOcupado(false);
   };
 
-  const listaFiltrada = filtroResultado
-    ? lista.filter(l => l.resultado === filtroResultado)
-    : lista;
+  const listaFiltrada = lista;   // LUCY-LECTURAS-008: el filtro se aplica en el servidor
 
   // ═══════════════════════════════════════════════════════════════════════════
   // ✅ PREORDEN — LUCY-PREORDEN-001 (2026-07-26)
@@ -687,33 +722,16 @@ export default function LlamadasIA({ user, onNavegar }) {
       )}
 
       {/* ✅ LUCY-CONSUMO-001: consumo del mes calendario (soporte de cobro) */}
-      <ConsumoLucy />
+      <ConsumoLucy refrescar={consumoKey} />
 
-      {/* Tarjetas resumen — histórico acumulado */}
-      {resumen && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(120px,1fr))', gap: 8, marginBottom: 14 }}>
-          <div style={{ background: '#f9fafb', borderRadius: 10, padding: '10px 12px' }}>
-            <div style={{ fontSize: 11, color: '#6b7280' }}>Llamadas (histórico){/* LUCY-CONSUMO-001 */}</div>
-            <div style={{ fontSize: 20, fontWeight: 800, color: '#1a1a2e' }}>{resumen.total || 0}</div>
-          </div>
-          <div style={{ background: '#dcfce7', borderRadius: 10, padding: '10px 12px' }}>
-            <div style={{ fontSize: 11, color: '#15803d' }}>Cierres</div>
-            <div style={{ fontSize: 20, fontWeight: 800, color: '#15803d' }}>{resumen.cerrada || 0}</div>
-          </div>
-          <div style={{ background: '#e0f2fe', borderRadius: 10, padding: '10px 12px' }}>
-            <div style={{ fontSize: 11, color: '#0369a1' }}>Reagendadas</div>
-            <div style={{ fontSize: 20, fontWeight: 800, color: '#0369a1' }}>{resumen.reagendada || 0}</div>
-          </div>
-          <div style={{ background: '#fff8e6', borderRadius: 10, padding: '10px 12px' }}>
-            <div style={{ fontSize: 11, color: '#b45309' }}>Escaladas</div>
-            <div style={{ fontSize: 20, fontWeight: 800, color: '#b45309' }}>{resumen.escalado_asesor || 0}</div>
-          </div>
-          <div style={{ background: '#f3f4f6', borderRadius: 10, padding: '10px 12px' }}>
-            <div style={{ fontSize: 11, color: '#6b7280' }}>No contestó</div>
-            <div style={{ fontSize: 20, fontWeight: 800, color: '#6b7280' }}>{resumen.sin_respuesta || 0}</div>
-          </div>
+      {/* LUCY-LECTURAS-008: lista de las últimas llamadas (el resumen vive en Consumo del mes) */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', margin: '4px 0 8px' }}>
+        <div>
+          <div style={{ fontWeight: 800, fontSize: 14, color: '#1a1a2e' }}>Últimas llamadas</div>
+          <div style={{ fontSize: 11, color: '#6b7280' }}>Las 50 más recientes{filtroResultado ? ' de este resultado' : ''} · toca una para ver la conversación</div>
         </div>
-      )}
+        <button onClick={cargar} style={{ border: '1px solid #e5e7eb', background: '#fff', borderRadius: 8, padding: '6px 12px', fontWeight: 700, fontSize: 12, cursor: 'pointer' }}>↻ Actualizar</button>
+      </div>
 
       {/* Filtros por resultado */}
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
@@ -742,7 +760,7 @@ export default function LlamadasIA({ user, onNavegar }) {
             const esCierre = reg.resultado === 'cerrada';
             const r = RESULTADOS[reg.resultado] || (reg.estado === 'en_curso' ? EN_CURSO : RESULTADOS.sin_respuesta);
             return (
-              <div key={reg.id} onClick={() => setDetalle(reg)}
+              <div key={reg.id} onClick={() => abrirDetalle(reg)}
                 style={{
                   background: esCierre ? '#f0fdf4' : '#fff',
                   border: esCierre ? '2px solid #4ade80' : '1.5px solid #e5e7eb',

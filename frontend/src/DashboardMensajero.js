@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
+import { iniciarRefrescoAuto, sufijoAuto } from './utils/refrescoAuto';   // LECTURAS-001
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 
@@ -255,10 +256,10 @@ const DashboardMensajero = ({ user }) => {
   // durante la ruta: se cargan UNA vez al abrir la vista. El polling de 15s
   // solo refresca el dashboard. CERO cambios visuales ni de flujo — la vista
   // móvil del mensajero queda intacta.
-  const cargar = useCallback(async () => {
+  const cargar = useCallback(async (opts) => {   // LECTURAS-001: opts.auto = temporizador
     if (!mensajeroId) return;
     try {
-      const d = await axios.get(`${API}/dashboards/mensajero/${mensajeroId}`, { headers: { Authorization: `Bearer ${token}` } });
+      const d = await axios.get(`${API}/dashboards/mensajero/${mensajeroId}${sufijoAuto(opts)}`, { headers: { Authorization: `Bearer ${token}` } });
       setData(d.data);
       setError('');
     } catch {
@@ -278,8 +279,8 @@ const DashboardMensajero = ({ user }) => {
   useEffect(() => {
     cargar();
     cargarProductos(); // una sola vez al montar
-    const t = setInterval(cargar, 15000);
-    return () => clearInterval(t);
+    // LECTURAS-001: antes cada 15–30 s aunque la pestaña estuviera oculta
+    return iniciarRefrescoAuto(cargar, 2 * 60 * 1000);
   }, [cargar, cargarProductos]);
 
   if (loading) return <div style={{ textAlign: 'center', padding: 60, color: '#9ca3af' }}>Cargando ruta del día...</div>;

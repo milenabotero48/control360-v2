@@ -7,6 +7,7 @@
 // ============================================================
 
 import React, { useState, useEffect, useRef } from 'react';
+import { iniciarRefrescoAuto } from './utils/refrescoAuto';   // LECTURAS-001
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 
@@ -52,9 +53,10 @@ export default function VencimientosAnny() {
 
   useEffect(() => {
     cargarDatos();
-    const interval = setInterval(cargarDatos, 30000);
+    // LECTURAS-001: antes cada 30 s aunque la pestaña estuviera oculta (6 endpoints por vuelta)
+    const detener = iniciarRefrescoAuto(() => cargarDatos(), 2 * 60 * 1000);
     return () => {
-      clearInterval(interval);
+      detener();
       if (pollRef.current) clearInterval(pollRef.current);
     };
   }, []);
@@ -62,8 +64,8 @@ export default function VencimientosAnny() {
   useEffect(() => {
     if (!chatAbierto) return;
     cargarHilo(chatAbierto);
-    const t = setInterval(() => cargarHilo(chatAbierto), 15000);
-    return () => clearInterval(t);
+    // LECTURAS-001: el chat abierto sigue cada 15 s, pero solo con la pestaña visible
+    return iniciarRefrescoAuto(() => cargarHilo(chatAbierto), 15000);
   }, [chatAbierto]);
 
   const cargarDatos = async () => {

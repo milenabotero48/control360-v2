@@ -144,16 +144,53 @@ router.get('/verificar/:clienteId', authenticate, async (req, res) => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════════
-// GET /api/cxc/gestiones/todas — Todas las gestiones (para dashboard)
+// ✅ LECTURAS-001 / SEG-TENANT-CXC-001 (2026-12-02)
+// Antes: /gestiones/todas leía la colección COMPLETA, sin filtro de empresa,
+// cada 60 s desde App.js en todas las páginas → fuga multi-tenant (cualquier
+// usuario recibía las gestiones de cobranza de otras empresas) y millones de
+// lecturas. Las gestiones no tenían adminId: el id de la empresa vive en
+// `realizadoPorId` (= req.adminId). Desde ahora también se guarda `adminId`.
 // ══════════════════════════════════════════════════════════════════════════════
+const adminDe = (req) => req.adminId || req.user.uid || req.user.id;
+
+const gestionesDelTenant = async (adminId) => {
+  // Igualdad simple sobre un campo: no requiere índice compuesto.
+  const snap = await db.collection('gestiones_cobranza').where('realizadoPorId', '==', adminId).get();
+  const lista = [];
+  snap.forEach(doc => lista.push({ id: doc.id, ...doc.data() }));
+  const seg = (t) => t?._seconds || t?.seconds || 0;
+  return lista.sort((a, b) => seg(b.createdAt) - seg(a.createdAt));
+};
+
+// Contador de seguimientos vencidos — mismo cálculo que hacía App.js en el
+// navegador, ahora en el servidor y cacheado 10 min por empresa.
+const CACHE_CONTADOR = new Map(); // adminId → { valor, exp }
+const TTL_CONTADOR_MS = 10 * 60 * 1000;
+const hoyCO = () => new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 10);
+
+router.get('/alertas/contador', authenticate, async (req, res) => {
+  try {
+    const adminId = adminDe(req);
+    const c = CACHE_CONTADOR.get(adminId);
+    if (c && c.exp > Date.now()) return res.json({ vencidos: c.valor, cache: true });
+    const gestiones = await gestionesDelTenant(adminId);
+    const porCliente = {};
+    gestiones.forEach(g => {
+      if (!g.proximoSeguimiento) return;
+      if (!porCliente[g.clienteId] || g.proximoSeguimiento > porCliente[g.clienteId].proximoSeguimiento) porCliente[g.clienteId] = g;
+    });
+    const hoy = hoyCO();
+    const valor = Object.values(porCliente).filter(g => g.proximoSeguimiento <= hoy).length;
+    CACHE_CONTADOR.set(adminId, { valor, exp: Date.now() + TTL_CONTADOR_MS });
+    res.json({ vencidos: valor });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 router.get('/gestiones/todas', authenticate, async (req, res) => {
   try {
-    const snap = await db.collection('gestiones_cobranza')
-      .orderBy('createdAt', 'desc')
-      .get();
-    const gestiones = [];
-    snap.forEach(doc => gestiones.push({ id: doc.id, ...doc.data() }));
-    res.json(gestiones);
+    res.json(await gestionesDelTenant(adminDe(req)));   // SEG-TENANT-CXC-001: solo la empresa propia
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -168,8 +205,10 @@ router.get('/gestiones/:clienteId', authenticate, async (req, res) => {
       .where('clienteId', '==', req.params.clienteId)
       .orderBy('createdAt', 'desc')
       .get();
+    const adminId = adminDe(req);
     const gestiones = [];
-    snap.forEach(doc => gestiones.push({ id: doc.id, ...doc.data() }));
+    // SEG-TENANT-CXC-001: nunca devolver gestiones de otra empresa
+    snap.forEach(doc => { const g = doc.data(); if ((g.adminId || g.realizadoPorId) === adminId) gestiones.push({ id: doc.id, ...g }); });
     res.json(gestiones);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -192,10 +231,12 @@ router.post('/gestiones', authenticate, async (req, res) => {
       proximoSeguimiento: proximoSeguimiento || null,
       realizadoPor: req.user.nombre || req.user.email,
       realizadoPorId: req.adminId || req.user.uid || req.user.id,
+      adminId: req.adminId || req.user.uid || req.user.id,   // SEG-TENANT-CXC-001
       fecha: new Date().toISOString(),
       createdAt: admin.firestore.FieldValue.serverTimestamp()
     };
     const ref = await db.collection('gestiones_cobranza').add(gestion);
+    CACHE_CONTADOR.delete(gestion.adminId);   // LECTURAS-001: el contador se recalcula
     res.status(201).json({ id: ref.id, ...gestion });
   } catch (e) {
     res.status(500).json({ error: e.message });
