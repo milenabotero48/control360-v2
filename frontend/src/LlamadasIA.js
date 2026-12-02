@@ -16,6 +16,7 @@
 // ============================================================
 
 import React, { useState, useEffect, useCallback } from 'react';
+import ConsumoLucy from './ConsumoLucy';   // ✅ LUCY-CONSUMO-001
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 
@@ -685,11 +686,14 @@ export default function LlamadasIA({ user, onNavegar }) {
         </div>
       )}
 
-      {/* Tarjetas resumen */}
+      {/* ✅ LUCY-CONSUMO-001: consumo del mes calendario (soporte de cobro) */}
+      <ConsumoLucy />
+
+      {/* Tarjetas resumen — histórico acumulado */}
       {resumen && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(120px,1fr))', gap: 8, marginBottom: 14 }}>
           <div style={{ background: '#f9fafb', borderRadius: 10, padding: '10px 12px' }}>
-            <div style={{ fontSize: 11, color: '#6b7280' }}>Total llamadas</div>
+            <div style={{ fontSize: 11, color: '#6b7280' }}>Llamadas (histórico){/* LUCY-CONSUMO-001 */}</div>
             <div style={{ fontSize: 20, fontWeight: 800, color: '#1a1a2e' }}>{resumen.total || 0}</div>
           </div>
           <div style={{ background: '#dcfce7', borderRadius: 10, padding: '10px 12px' }}>

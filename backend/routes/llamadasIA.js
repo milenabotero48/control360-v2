@@ -51,6 +51,7 @@ const {
   tenantTieneLucyActiva,
 } = require('../services/llamadasIAService');
 const horarioCO = require('../services/festivosColombia');   // ✅ LUCY-HORARIO-001
+const { obtenerConsumoMes } = require('../services/lucyConsumoService');   // ✅ LUCY-CONSUMO-001
 
 // ✅ LUCY-MES-004 / LUCY-PAQUETE-005 — validación compartida por /ejecutar-motor
 // y /programar. Devuelve { error } o { mes, maxLlamadas } ya normalizados.
@@ -311,7 +312,11 @@ router.get('/', async (req, res) => {
 router.get('/resumen', async (req, res) => {
   try {
     const adminId = getAdminId(req);
-    const snap = await db.collection('llamadas_ia').where('adminId', '==', adminId).limit(2000).get();
+    // ✅ LUCY-CONSUMO-001: antes .limit(2000) — con 1.995 llamadas el contador
+    // estaba a punto de congelarse en 2.000 sin aviso. Se lee todo el tenant,
+    // pero solo los 3 campos que se usan (respuesta liviana).
+    const snap = await db.collection('llamadas_ia').where('adminId', '==', adminId)
+      .select('esPrueba', 'resultado', 'estado').get();
 
     const resumen = {
       total: 0, cerrada: 0, reagendada: 0, inactivo_cliente: 0,
@@ -327,6 +332,29 @@ router.get('/resumen', async (req, res) => {
 
     return res.json(resumen);
   } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ✅ LUCY-CONSUMO-001 — GET /api/llamadas-ia/consumo?mes=YYYY-MM[&detalle=0]
+// Consumo del mes CALENDARIO en que se hicieron las llamadas (hora Colombia),
+// no por mes de vencimiento. Unidad de cobro = llamada realizada.
+// Devuelve resumen + detalle por cliente (días llamado, total, resultado).
+// SuperAdmin puede consultar otro tenant con &adminId=<uid>.
+// ─────────────────────────────────────────────────────────────────────────────
+router.get('/consumo', async (req, res) => {
+  try {
+    let adminId = getAdminId(req);
+    if (req.query.adminId && req.query.adminId !== adminId) {
+      if (!(await esSuperAdmin(req))) return res.status(403).json({ error: 'Solo SuperAdmin' });
+      adminId = String(req.query.adminId);
+    }
+    const conDetalle = req.query.detalle !== '0';
+    const data = await obtenerConsumoMes(adminId, req.query.mes, { conDetalle });
+    return res.json(data);
+  } catch (err) {
+    console.error('[LUCY-CONSUMO-001] GET /consumo:', err);
     return res.status(500).json({ error: err.message });
   }
 });
