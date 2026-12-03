@@ -22,6 +22,11 @@ const { pagoPendienteValidacion } = require('../services/validacionPagos');
 // ═════════════════════════════════════════════════════════════════════════════
 const CACHE_AUTO = new Map(); // clave → { data, exp }
 const TTL_AUTO_MS = 90 * 1000;
+// ✅ LECTURAS-005 (2026-12-02): Tesorería y Comercial calculan cartera e
+// indicadores del mes leyendo el histórico de órdenes; esos datos no cambian
+// minuto a minuto. Su refresco AUTOMÁTICO reutiliza el cálculo 10 min. Entrar
+// a la pantalla, una acción o "actualizar" siguen calculando en vivo.
+const TTL_AUTO_POR_DASH = { tesoreria: 10 * 60 * 1000, comercial: 10 * 60 * 1000 };
 const cacheAuto = (nombre) => (req, res, next) => {
   const adminId = req.adminId || req.user?.uid || req.user?.id;
   const clave = `${nombre}|${adminId}|${JSON.stringify(req.params || {})}`;
@@ -31,7 +36,7 @@ const cacheAuto = (nombre) => (req, res, next) => {
   }
   const json = res.json.bind(res);
   res.json = (data) => {
-    if (res.statusCode < 400) CACHE_AUTO.set(clave, { data, exp: Date.now() + TTL_AUTO_MS });
+    if (res.statusCode < 400) CACHE_AUTO.set(clave, { data, exp: Date.now() + (TTL_AUTO_POR_DASH[nombre] || TTL_AUTO_MS) });   // LECTURAS-005
     return json(data);
   };
   next();
