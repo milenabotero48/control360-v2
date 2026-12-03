@@ -38,6 +38,7 @@ const { normalizarTelefono: normTelCiclo } = require('../services/vencimientosSe
 // ✅ VENC-EDICION-001 / VENC-IMPORT-LOTE-001: editar, borrar y revertir pasan
 // por la MISMA autorización por PIN que egresos y órdenes (FIX PIN-UNICO-001).
 const { verificarPin } = require('./_autorizacion');
+const clientesIndice = require('../services/clientesIndice');   // LECTURAS-002
 
 // ─── HELPER: auditoría (mismo patrón de clients.js) ─────────────────────────
 const auditar = async ({ accion, descripcion, usuarioId, usuarioNombre, datos = {} }) => {
@@ -1148,6 +1149,7 @@ router.post('/importar', async (req, res) => {
     }
 
     if (ops > 0) await batch.commit();
+    clientesIndice.invalidar(adminId);   // LECTURAS-002: la importación pudo crear clientes
 
     // ✅ VENC-IMPORT-DUP-001: escritura final de los vencimientos, ya con las
     // cantidades sumadas. Va después del bucle porque hasta que no se recorre

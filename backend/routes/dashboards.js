@@ -36,6 +36,40 @@ const cacheAuto = (nombre) => (req, res, next) => {
   };
   next();
 };
+// ═════════════════════════════════════════════════════════════════════════════
+// ✅ LECTURAS-004 (2026-12-02) — leer solo las órdenes que importan
+// Taller y Mensajero leían TODO el histórico de órdenes en cada respuesta.
+// Lo que muestran depende solo de: (a) órdenes abiertas (por estado) y
+// (b) órdenes que cambiaron este mes (lo completado hoy / en el mes).
+// Toda orden completada en el mes tiene updatedAt >= inicio de mes, porque la
+// escritura que la completa fija updatedAt.
+// Firestore filtra por TIPO: un rango con Timestamp no ve los updatedAt
+// guardados como texto (y viceversa) y NO avisa — devuelve menos en silencio.
+// Por eso se consultan los dos tipos y se unen. Si falta el índice compuesto
+// se vuelve al camino anterior (leer todo) con aviso en el log.
+// Índices: orders adminId+updatedAt · orders adminId+mensajeroId+updatedAt
+// ═════════════════════════════════════════════════════════════════════════════
+const ordenesAcotadas = async (base, { estados, desdeISO, campos, etiqueta }) => {
+  const sel = (q) => (campos && campos.length ? q.select(...campos) : q);
+  const porId = new Map();
+  const agregar = (snap) => snap.docs.forEach(d => porId.set(d.id, { id: d.id, ...d.data() }));
+  try {
+    const consultas = [];
+    if (estados && estados.length) consultas.push(sel(base.where('estado', 'in', estados)).get());
+    if (desdeISO) {
+      consultas.push(sel(base.where('updatedAt', '>=', Timestamp.fromDate(new Date(desdeISO)))).get());
+      consultas.push(sel(base.where('updatedAt', '>=', desdeISO)).get());
+    }
+    (await Promise.all(consultas)).forEach(agregar);
+    return [...porId.values()];
+  } catch (e) {
+    if (!(e.code === 9 || /index/i.test(e.message || ''))) throw e;
+    console.warn(`[LECTURAS-004] ${etiqueta}: falta índice de orders con updatedAt — camino lento. Crear con el enlace de Firestore.`);
+    const snap = await sel(base).get();
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  }
+};
+
 // Limpieza de entradas vencidas para que el Map no crezca sin control.
 setInterval(() => { const t = Date.now(); for (const [k, v] of CACHE_AUTO) if (v.exp < t) CACHE_AUTO.delete(k); }, 10 * 60 * 1000).unref();
 
@@ -578,15 +612,19 @@ router.get('/mensajero/:mensajeroId', cacheAuto('mensajero'), async (req, res) =
   try {
     // ✅ FIX PERF-DASH-002: sin .select() se traían documentos completos
     // (historialEstados, fotos) cada 15 segundos por cada mensajero activo.
-    const snap = await db.collection('orders')
-      .where('adminId', '==', adminId)
-      .where('mensajeroId', '==', mensajeroId)
-      .select('estado', 'fechaCompletada', 'completadaEn', 'updatedAt',
-              'total', 'subtotal', 'ivaValor', 'montoPagado', 'fotoEntrega', 'numeroOrden',
-              'clienteNombre', 'lugarAtencion', 'sucursalDireccion',
-              'clienteDireccion', 'direccionTarea', 'notasOrden', 'items')
-      .get();
-    ordenes = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    // ✅ LECTURAS-004: ruta (estados abiertos) + lo que cambió este mes,
+    // en vez de todo el histórico del mensajero.
+    ordenes = await ordenesAcotadas(
+      db.collection('orders').where('adminId', '==', adminId).where('mensajeroId', '==', mensajeroId),
+      {
+        estados: ['programada', 'en_ruta_recogida', 'despacho', 'en_ruta_entrega', 'entrega_cobranza'],
+        desdeISO: mes.inicioISO,
+        campos: ['estado', 'fechaCompletada', 'completadaEn', 'updatedAt',
+                 'total', 'subtotal', 'ivaValor', 'montoPagado', 'fotoEntrega', 'numeroOrden',
+                 'clienteNombre', 'lugarAtencion', 'sucursalDireccion',
+                 'clienteDireccion', 'direccionTarea', 'notasOrden', 'items'],
+        etiqueta: 'mensajero',
+      });
   } catch (e) { warnings.push('orders: ' + e.message); }
 
   // Ruta de hoy (asignadas y no cerradas)
@@ -687,11 +725,17 @@ router.get('/taller', cacheAuto('taller'), async (req, res) => {
     // ✅ FIX PERF-DASH-002: este endpoint traía TODOS los campos de TODAS las
     // órdenes del tenant (historialEstados, fotos, etc.) cada 20 segundos.
     // .select() reduce el payload a solo los campos que usan los KPIs.
-    const snap = await db.collection('orders').where('adminId', '==', adminId)
-      .select('estado', 'fechaCompletada', 'completadaEn', 'updatedAt',
-              'createdAt', 'fechaEnTaller', 'items', 'numeroOrden', 'clienteNombre')
-      .get();
-    ordenes = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    // ✅ LECTURAS-004: cola del taller (en_taller) + lo que cambió desde hoy
+    // a las 00:00 (completadas hoy), en vez de todo el histórico.
+    ordenes = await ordenesAcotadas(
+      db.collection('orders').where('adminId', '==', adminId),
+      {
+        estados: ['en_taller'],
+        desdeISO: hoy.inicioISO,
+        campos: ['estado', 'fechaCompletada', 'completadaEn', 'updatedAt',
+                 'createdAt', 'fechaEnTaller', 'items', 'numeroOrden', 'clienteNombre'],
+        etiqueta: 'taller',
+      });
   } catch (e) { warnings.push('orders: ' + e.message); }
 
   const enTaller = ordenes.filter(o => o.estado === 'en_taller');

@@ -21,7 +21,11 @@
 // vencimiento aparece en el panel al recargar, no en un minuto.
 // ============================================================
 
-const TTL_MS = 60 * 1000;
+// ✅ LECTURAS-003 (2026-12-02): 60 s → 5 min. Cada recarga lee TODOS los
+// vencimientos del tenant más sus clientes (miles de lecturas). Los módulos que
+// los modifican (rutas, Lucy, Anny, comercial, servicio) ya invalidan de forma
+// explícita, así que el TTL es solo la red de seguridad.
+const TTL_MS = 5 * 60 * 1000;
 
 // adminId → { filas, expira }
 const CACHE = new Map();

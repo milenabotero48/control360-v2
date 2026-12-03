@@ -3,6 +3,7 @@ const router = express.Router();
 const { db, admin } = require('../config/firebase');
 const jwt = require('jsonwebtoken');
 const { authenticate, validarTenant } = require('../middleware/auth');
+const clientesIndice = require('../services/clientesIndice');   // LECTURAS-002
 
 // ✅ DUP-002: normalización telefónica coherente con el resto del dominio
 // comercial (misma regla que comercial.js): 10 dígitos limpios, sin prefijo 57.
@@ -63,7 +64,24 @@ router.get('/', authenticate, async (req, res) => {
       query = query.where('activo', '==', true);
     }
 
-    // Si hay búsqueda: cargar todos, filtrar en servidor, devolver max 100
+    // ✅ LECTURAS-002: la búsqueda usa el índice en memoria y solo lee los
+    // documentos que coinciden (~100 lecturas en vez de todos los clientes).
+    // Si el índice falla por cualquier motivo, sigue el camino anterior.
+    if (buscar) {
+      try {
+        const encontrados = await clientesIndice.buscar(adminId, {
+          buscar,
+          empresaId: empresaId || null,
+          incluirInactivos: activo === 'todos' && req.user.role === 'admin',
+          limite: Number(limite) || 100,
+        });
+        return res.json(encontrados);
+      } catch (eIdx) {
+        console.warn('[LECTURAS-002] Índice de clientes falló, camino anterior:', eIdx.message);
+      }
+    }
+
+    // Camino anterior (respaldo): cargar todos, filtrar en servidor, devolver max 100
     if (buscar) {
       const snapshot = await query.get();
       let clientes = [];
@@ -290,6 +308,7 @@ router.post('/', authenticate, async (req, res) => {
     };
 
     const ref = await db.collection('clients').add(nuevoCliente);
+    clientesIndice.invalidar(nuevoCliente.adminId);   // LECTURAS-002
 
     await auditar({
       accion: 'CREAR_CLIENTE',
@@ -599,6 +618,7 @@ router.put('/:id', authenticate, validarTenant('clients'), async (req, res) => {
     if (empresaId) { cambios.empresaId = empresaId; cambios.empresaNombre = empresaNombre || ''; }
 
     await clienteRef.update(cambios);
+    clientesIndice.invalidar(req.adminId || req.user.uid || req.user.id);   // LECTURAS-002
 
     await auditar({
       accion: 'EDITAR_CLIENTE',
@@ -636,6 +656,7 @@ router.delete('/:id', authenticate, validarTenant('clients'), async (req, res) =
 
     if (tieneOrdenes) {
       await clienteRef.update({ activo: false, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      clientesIndice.invalidar(req.adminId || req.user.uid || req.user.id);   // LECTURAS-002
       await auditar({
         accion: 'DESACTIVAR_CLIENTE',
         descripcion: 'Admin desactivó cliente ' + datosCliente.nombre + ' (tiene historial)',
@@ -646,6 +667,7 @@ router.delete('/:id', authenticate, validarTenant('clients'), async (req, res) =
       res.json({ accion: 'desactivado', mensaje: datosCliente.nombre + ' fue desactivado. Permanece en el historial.' });
     } else {
       await clienteRef.delete();
+      clientesIndice.invalidar(req.adminId || req.user.uid || req.user.id);   // LECTURAS-002
       await auditar({
         accion: 'ELIMINAR_CLIENTE',
         descripcion: 'Admin eliminó cliente ' + datosCliente.nombre + ' (sin historial)',

@@ -25,6 +25,7 @@
 const express = require('express');
 const router = express.Router();
 const { db, admin } = require('../config/firebase');
+const clientesIndice = require('../services/clientesIndice');   // LECTURAS-002
 
 // ─── Helpers (patrón estándar del proyecto) ─────────────────────────────────
 const getAdminId = (req) => req.adminId || req.user?.uid || req.user?.id;
@@ -1449,6 +1450,7 @@ router.post('/prospectos/:id/llamada', async (req, res) => {
               activo: true,
               createdAt: admin.firestore.FieldValue.serverTimestamp(),
             });
+            clientesIndice.invalidar(adminId);   // LECTURAS-002
             clienteVinculadoId = refC.id;
           }
         } catch (eC) { console.warn('TELEVENC-003 resolver cliente:', eC.message); }
@@ -1697,6 +1699,7 @@ router.post('/prospectos/:id/convertir', async (req, res) => {
         activo: true,
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
       });
+      clientesIndice.invalidar(adminId);   // LECTURAS-002
       clienteId = refC.id;
     }
 
