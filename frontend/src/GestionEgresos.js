@@ -2414,7 +2414,11 @@ export default function GestionEgresos({ user, onNavegar }) {
         // ✅ EGRESO-VEHICULO-001 · si el endpoint aún no existe, degrada a lista vacía
         axios.get(`${API}/vehiculos`, { headers: h }).catch(() => ({ data: [] })),
         // ✅ EGRESO-VISUAL-001 · órdenes para el comparativo Ingresos vs Gastos
-        axios.get(`${API}/orders`, { headers: h }).catch(() => ({ data: [] })),
+        // ✅ LECTURAS-006: esta llamada leía TODO el histórico de órdenes en cada
+        // apertura de Egresos, y la respuesta ({ ordenes }) no coincidía con lo
+        // que se leía abajo (data.orders): los ingresos siempre daban 0. Se
+        // quita la lectura; la gráfica se rehará con un cálculo del backend (ERI).
+        Promise.resolve({ data: [] }),
         // ✅ NOMINA-PROVISIONES-001 · empleados, para detectar anticipos
         axios.get(`${API}/empleados`, { headers: h }).catch(() => ({ data: [] })),
       ]);

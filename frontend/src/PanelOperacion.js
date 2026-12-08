@@ -8,7 +8,8 @@
 // cobro, cartera), cuánto tarda cada proceso (mediana, promedio,
 // máximo), el ciclo completo y las órdenes más demoradas.
 //
-// Datos: GET /api/dashboards/operacion?mes=YYYY-MM (caché 5 min).
+// Datos: GET /api/dashboards/operacion?mes=YYYY-MM (caché 30 min;
+// LECTURAS-006: el botón Actualizar del Dashboard fuerza el cálculo).
 // Solo lectura. Sin librerías de gráficos: SVG propio, liviano y
 // responsive. En móvil las filas se vuelven tarjetas.
 // ============================================================
@@ -61,7 +62,7 @@ const useIsMobile = () => {
   return mob;
 };
 
-function PanelOperacionInterno() {
+function PanelOperacionInterno({ refrescarToken = 0 }) {   // LECTURAS-006
   const isMobile = useIsMobile();
   const [mes, setMes] = useState(mesActualCO);
   const [data, setData] = useState(null);
@@ -70,10 +71,11 @@ function PanelOperacionInterno() {
   const [verDias, setVerDias] = useState(false);
   const headers = useMemo(() => ({ Authorization: `Bearer ${localStorage.getItem('token')}` }), []);
 
-  const cargar = useCallback(async (m) => {
+  const cargar = useCallback(async (m, forzar = false) => {
     setCargando(true); setError('');
     try {
-      const r = await axios.get(`${API}/dashboards/operacion`, { params: { mes: m }, headers });
+      // LECTURAS-006: forzar = botón Actualizar del Dashboard
+      const r = await axios.get(`${API}/dashboards/operacion`, { params: forzar ? { mes: m, refrescar: 1 } : { mes: m }, headers });
       setData(r.data);
     } catch (e) {
       setError(e.response?.data?.error || 'No se pudo cargar la operación del mes');
@@ -82,11 +84,17 @@ function PanelOperacionInterno() {
 
   useEffect(() => { cargar(mes); }, [mes, cargar]);
 
-  // ✅ OPER-GERENCIAL-003: refresco cada 5 min, solo con la pestaña visible
+  // LECTURAS-006: el Dashboard pide recalcular (botón Actualizar).
+  useEffect(() => {
+    if (refrescarToken > 0) cargar(mes, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refrescarToken]);
+
+  // ✅ OPER-GERENCIAL-003: refresco cada 30 min (LECTURAS-006; antes 5), solo con la pestaña visible
   // (misma regla que el dashboard general, DASHBOARD-001). Al volver a la
   // pestaña se refresca si el dato ya venció.
   useEffect(() => {
-    const REFRESCO_MS = 5 * 60 * 1000;
+    const REFRESCO_MS = 30 * 60 * 1000;   // LECTURAS-006
     let ultima = Date.now();
     const tick = () => { if (document.visibilityState === 'visible') { ultima = Date.now(); cargar(mes); } };
     const t = setInterval(tick, REFRESCO_MS);
@@ -244,8 +252,8 @@ class LimitePanel extends React.Component {
   }
 }
 
-export default function PanelOperacion() {
-  return <LimitePanel><PanelOperacionInterno /></LimitePanel>;
+export default function PanelOperacion({ refrescarToken = 0 }) {   // LECTURAS-006
+  return <LimitePanel><PanelOperacionInterno refrescarToken={refrescarToken} /></LimitePanel>;
 }
 
 // ── Subcomponentes ──────────────────────────────────────────

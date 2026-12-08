@@ -24,6 +24,15 @@ const fmtCop = (v) => new Intl.NumberFormat('es-CO', {
 
 const fmtNum = (v) => new Intl.NumberFormat('es-CO').format(v || 0);
 
+// ✅ LECTURAS-006: "hace X min" para la cartera (se calcula cada 30 min).
+const haceCuanto = (iso) => {
+  if (!iso) return '';
+  const min = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  if (min < 1) return 'hace un momento';
+  if (min < 60) return `hace ${min} min`;
+  return `hace ${Math.floor(min / 60)} h ${min % 60} min`;
+};
+
 // ─── KPI CARD ────────────────────────────────────────────────────────────────
 const KpiCard = ({ icon, label, value, sub, color, alerta }) => (
   <div style={{
@@ -54,12 +63,17 @@ const DashboardTesoreria = ({ user }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError]     = useState('');
   const [mostrarLote, setMostrarLote] = useState(false); // ✅ PAGO-LOTE-004
+  const [actualizandoCartera, setActualizandoCartera] = useState(false); // LECTURAS-006
 
   const token = localStorage.getItem('token');
 
   const cargar = useCallback(async (opts) => {   // LECTURAS-001: opts.auto = temporizador
     try {
-      const r = await axios.get(`${API}/dashboards/tesoreria${sufijoAuto(opts)}`, {
+      // LECTURAS-006: opts.refrescarCartera = botón "Actualizar cartera"
+      const url = opts && opts.refrescarCartera
+        ? `${API}/dashboards/tesoreria?refrescarCartera=1`
+        : `${API}/dashboards/tesoreria${sufijoAuto(opts)}`;
+      const r = await axios.get(url, {
         headers: { Authorization: `Bearer ${token}` }
       });
       setData(r.data);
@@ -70,6 +84,12 @@ const DashboardTesoreria = ({ user }) => {
       setLoading(false);
     }
   }, [token]);
+
+  // LECTURAS-006: recalcular la cartera al instante
+  const actualizarCartera = async () => {
+    setActualizandoCartera(true);
+    try { await cargar({ refrescarCartera: true }); } finally { setActualizandoCartera(false); }
+  };
 
   useEffect(() => {
     cargar();
@@ -88,7 +108,7 @@ const DashboardTesoreria = ({ user }) => {
   return (
     <div style={{ padding: 28, maxWidth: 1400, margin: '0 auto', fontFamily: "'Segoe UI', sans-serif" }}>
       {/* ✅ PAGO-LOTE-004 */}
-      {mostrarLote && <ValidacionPagosLote onCerrar={() => { setMostrarLote(false); cargar(); }} onProcesado={() => cargar()} />}
+      {mostrarLote && <ValidacionPagosLote onCerrar={() => { setMostrarLote(false); cargar({ refrescarCartera: true }); }} onProcesado={() => cargar({ refrescarCartera: true })} />}
 
       {/* HEADER */}
       <div style={{ marginBottom: 24 }}>
@@ -134,6 +154,19 @@ const DashboardTesoreria = ({ user }) => {
           )}
         </div>
       )}
+
+      {/* ✅ LECTURAS-006: la cartera se calcula cada 30 min; botón para recalcular ya */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end', gap: 10, marginBottom: 10 }}>
+        {data.carteraCalculadaEn && (
+          <span style={{ fontSize: 12, color: '#6b7280' }}>
+            Cartera y pagos por validar calculados {haceCuanto(data.carteraCalculadaEn)}
+          </span>
+        )}
+        <button onClick={actualizarCartera} disabled={actualizandoCartera}
+          style={{ padding: '7px 14px', background: '#fff', color: '#b45309', border: '1px solid #fcd34d', borderRadius: 8, cursor: actualizandoCartera ? 'wait' : 'pointer', fontWeight: 700, fontSize: 12 }}>
+          {actualizandoCartera ? 'Actualizando…' : '↻ Actualizar cartera'}
+        </button>
+      </div>
 
       {/* 4 KPIs principales — FIX: Tesorería no ve utilidad ni egresos (son del admin).
           Tesorería ve: saldo en cajas, ingresos del mes, CxC pendiente y egresos POR PAGAR. */}

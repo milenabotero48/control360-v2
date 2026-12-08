@@ -179,8 +179,11 @@ const dentroDeRango = (val, inicioISO, finISO) => {
 //   movimientos → tipo (Asc) + userId (Asc) + createdAt (Asc)
 // ═════════════════════════════════════════════════════════════════════════════
 
-const TTL_OPERATIVO = 60 * 1000;        // 1 minuto
-const TTL_ACUMULADO = 10 * 60 * 1000;   // 10 minutos
+// ✅ LECTURAS-006 (2026-12-08): decisión de Milena — el dashboard casi no se
+// usa en tiempo real. Los dos bloques se calculan cada 30 min por empresa y el
+// botón "Actualizar" (?refrescar=1) recalcula al instante.
+const TTL_OPERATIVO = 30 * 60 * 1000;   // antes 1 minuto
+const TTL_ACUMULADO = 30 * 60 * 1000;   // antes 10 minutos
 
 const cacheDash = new Map(); // adminId → { operativo:{data,exp}, acumulado:{data,exp} }
 
@@ -195,8 +198,14 @@ const conCache = async (adminId, bloque, ttl, calcular) => {
   const e = t[bloque];
   if (e && Date.now() < e.exp) return e.data;
   const data = await calcular();
-  t[bloque] = { data, exp: Date.now() + ttl };
+  t[bloque] = { data, exp: Date.now() + ttl, en: Date.now() };   // LECTURAS-006: 'en' = cuándo se calculó
   return data;
+};
+// LECTURAS-006: hora del cálculo más antiguo de los bloques del tenant.
+const calculadoEnDash = (adminId) => {
+  const t = cacheDash.get(adminId) || {};
+  const marcas = [t.operativo?.en, t.acumulado?.en].filter(Boolean);
+  return marcas.length ? new Date(Math.min(...marcas)).toISOString() : new Date().toISOString();
 };
 
 const invalidarCacheDashboard = (adminId) => {
@@ -233,6 +242,8 @@ const leerConFallback = async (queryFiltrada, queryBase, etiqueta, warnings) => 
 router.get('/admin', async (req, res) => {
   const warnings = [];
   const adminId = req.adminId || req.user.uid || req.user.id;
+  // ✅ LECTURAS-006: botón "Actualizar" del dashboard → recalcular ya.
+  if (req.query.refrescar === '1') invalidarCacheDashboard(adminId);
 
   const hoy = rangoHoyCO();
   const mes = rangoMesCO();
@@ -490,6 +501,7 @@ router.get('/admin', async (req, res) => {
     alertas,
     productosStockCritico,
     ordenesRecientes,
+    calculadoEn: calculadoEnDash(adminId),   // LECTURAS-006
     warnings
   });
 });
@@ -497,6 +509,54 @@ router.get('/admin', async (req, res) => {
 // ═════════════════════════════════════════════════════════════════════════════
 // GET /api/dashboards/tesoreria
 // ─────────────────────────────────────────────────────────────────────────────
+// ✅ LECTURAS-006 (2026-12-08) — Tesorería separada en dos partes
+//  · CARTERA (lee el histórico de órdenes): cxcPendiente, clientesConDeuda,
+//    topDeudores y pagosElectronicosSinValidar. Decisión de Milena: se calcula
+//    cada 30 min por empresa (compartido por todos sus usuarios, también al
+//    entrar a la pantalla) y el botón "Actualizar cartera" (?refrescarCartera=1)
+//    recalcula ya. Mismas reglas de antes: las cifras no cambian.
+//  · EN VIVO (barato): cajas, movimientos SOLO del mes, egresos pendientes y
+//    provisionales con consulta directa, órdenes por facturar por estado.
+// ═════════════════════════════════════════════════════════════════════════════
+const TTL_CARTERA_TES_MS = 30 * 60 * 1000;
+const cacheCarteraTes = new Map(); // adminId → { data, exp, en }
+
+const carteraTesoreria = async (adminId, forzar) => {
+  const c = cacheCarteraTes.get(adminId);
+  if (!forzar && c && c.exp > Date.now()) return c;
+  let cxcPendiente = 0;
+  let clientesConDeuda = 0;
+  let topDeudores = [];
+  let pagosElectronicosSinValidar = 0;
+  const snap = await db.collection('orders').where('adminId', '==', adminId)
+    .select('estado', 'total', 'montoPagado', 'clienteNombre', 'formaPago', 'pagoValidado',
+            'pagado', 'pagoRechazado', 'pagoVirtualPendienteValidar')
+    .get();
+  const deudaPorCliente = {};
+  snap.forEach(d => {
+    const o = d.data();
+    const saldo = (Number(o.total) || 0) - (Number(o.montoPagado) || 0);
+    if (saldo > 0 && ['completada', 'cuadre_dinero', 'cxc'].includes(o.estado)) {
+      cxcPendiente += saldo;
+      const k = o.clienteNombre || 'Sin nombre';
+      deudaPorCliente[k] = (deudaPorCliente[k] || 0) + saldo;
+    }
+    if (pagoPendienteValidacion(o)) pagosElectronicosSinValidar++;
+  });
+  clientesConDeuda = Object.keys(deudaPorCliente).length;
+  topDeudores = Object.entries(deudaPorCliente)
+    .map(([nombre, saldo]) => ({ nombre, saldo }))
+    .sort((a, b) => b.saldo - a.saldo)
+    .slice(0, 5);
+  const nuevo = {
+    data: { cxcPendiente, clientesConDeuda, topDeudores, pagosElectronicosSinValidar },
+    exp: Date.now() + TTL_CARTERA_TES_MS,
+    en: Date.now()
+  };
+  cacheCarteraTes.set(adminId, nuevo);
+  return nuevo;
+};
+
 router.get('/tesoreria', cacheAuto('tesoreria'), async (req, res) => {
   const warnings = [];
   const adminId = req.adminId || req.user.uid || req.user.id;
@@ -516,12 +576,22 @@ router.get('/tesoreria', cacheAuto('tesoreria'), async (req, res) => {
   } catch (e) { warnings.push('cajas: ' + e.message); }
 
   // Movimientos del mes (ingresos / egresos)
+  // ✅ LECTURAS-006: solo los del mes, con el índice tipo+userId+createdAt que
+  // ya usa el dashboard principal. Sin índice → lectura completa (como antes).
   let ingresosMes = 0, egresosMesMovs = 0;
   try {
-    const snap = await db.collection('movimientos').where('userId', '==', adminId)
-      .select('tipo', 'monto', 'createdAt')
-      .get();
-    snap.forEach(d => {
+    const tsIni = Timestamp.fromDate(new Date(mes.inicioISO));
+    const tsFin = Timestamp.fromDate(new Date(mes.finISO));
+    const baseMov = db.collection('movimientos').where('userId', '==', adminId);
+    const [snapIng, snapEgr] = await Promise.all(['ingreso', 'egreso'].map(tipo =>
+      leerConFallback(
+        baseMov.where('tipo', '==', tipo).where('createdAt', '>=', tsIni).where('createdAt', '<=', tsFin)
+          .select('tipo', 'monto', 'createdAt'),
+        baseMov.where('tipo', '==', tipo).select('tipo', 'monto', 'createdAt'),
+        `movimientos.tesoreria.${tipo}`, warnings
+      )
+    ));
+    [...snapIng.docs, ...snapEgr.docs].forEach(d => {
       const m = d.data();
       if (dentroDeRango(m.createdAt, mes.inicioISO, mes.finISO)) {
         if (m.tipo === 'ingreso') ingresosMes += Number(m.monto) || 0;
@@ -531,57 +601,45 @@ router.get('/tesoreria', cacheAuto('tesoreria'), async (req, res) => {
   } catch (e) { warnings.push('movimientos: ' + e.message); }
   const utilidadMes = ingresosMes - egresosMesMovs;
 
-  // CxC pendiente (agrupado por cliente) + pendientes de facturar (una sola query)
+  // Cartera (histórico) — LECTURAS-006: cada 30 min o con el botón
   let cxcPendiente = 0;
   let clientesConDeuda = 0;
   let topDeudores = [];
-  let pendientesFacturar = 0;
   let pagosElectronicosSinValidar = 0;
+  let carteraCalculadaEn = null;
   try {
-    const snap = await db.collection('orders').where('adminId', '==', adminId)
-      .select('estado', 'total', 'montoPagado', 'clienteNombre', 'formaPago', 'pagoValidado',
-              'pagado', 'pagoRechazado', 'pagoVirtualPendienteValidar')
-      .get();
-    const deudaPorCliente = {};
-    snap.forEach(d => {
-      const o = d.data();
-      const saldo = (Number(o.total) || 0) - (Number(o.montoPagado) || 0);
-      if (saldo > 0 && ['completada', 'cuadre_dinero', 'cxc'].includes(o.estado)) {
-        cxcPendiente += saldo;
-        const k = o.clienteNombre || 'Sin nombre';
-        deudaPorCliente[k] = (deudaPorCliente[k] || 0) + saldo;
-      }
-      if (['facturado', 'entrega_cobranza'].includes(o.estado)) pendientesFacturar++;
-      if (pagoPendienteValidacion(o)) pagosElectronicosSinValidar++;
-    });
-    clientesConDeuda = Object.keys(deudaPorCliente).length;
-    topDeudores = Object.entries(deudaPorCliente)
-      .map(([nombre, saldo]) => ({ nombre, saldo }))
-      .sort((a, b) => b.saldo - a.saldo)
-      .slice(0, 5);
+    const c = await carteraTesoreria(adminId, req.query.refrescarCartera === '1');
+    ({ cxcPendiente, clientesConDeuda, topDeudores, pagosElectronicosSinValidar } = c.data);
+    carteraCalculadaEn = new Date(c.en).toISOString();
   } catch (e) { warnings.push('orders: ' + e.message); }
 
-  // Egresos pendientes (por pagar)
+  // Por facturar — LECTURAS-006: consulta por estado (antes salía de leer
+  // todas las órdenes). Mismo criterio.
+  let pendientesFacturar = 0;
+  try {
+    const snap = await db.collection('orders').where('adminId', '==', adminId)
+      .where('estado', 'in', ['facturado', 'entrega_cobranza']).select('estado').get();
+    pendientesFacturar = snap.size;
+  } catch (e) { warnings.push('por facturar: ' + e.message); }
+
+  // Egresos pendientes (por pagar) y provisionales sin cuadrar
+  // ✅ LECTURAS-006: dos consultas directas en vez de leer todos los egresos.
   let egresosPorPagar = 0;
   let countEgresosPendientes = 0;
   let provisionalesPendientes = 0;
   try {
-    const snap = await db.collection('egresos').where('userId', '==', adminId)
-      .select('estado', 'totalPagar', 'monto', 'tipo', 'cuadrado')
-      .get();
-    snap.forEach(d => {
+    const baseEg = db.collection('egresos').where('userId', '==', adminId);
+    const [snapPend, snapProv] = await Promise.all([
+      baseEg.where('estado', '==', 'PENDIENTE').select('estado', 'totalPagar', 'monto').get(),
+      baseEg.where('tipo', '==', 'provisional').where('cuadrado', '==', false).select('tipo').get()
+    ]);
+    snapPend.forEach(d => {
       const e = d.data();
-      if (e.estado === 'PENDIENTE') {
-        egresosPorPagar += Number(e.totalPagar || e.monto) || 0;
-        countEgresosPendientes++;
-      }
-      if (e.tipo === 'provisional' && e.cuadrado === false) {
-        provisionalesPendientes++;
-      }
+      egresosPorPagar += Number(e.totalPagar || e.monto) || 0;
+      countEgresosPendientes++;
     });
+    provisionalesPendientes = snapProv.size;
   } catch (e) { warnings.push('egresos: ' + e.message); }
-
-  // (pendientesFacturar y pagosElectronicosSinValidar ya calculados arriba)
 
   res.json({
     fechaCO: hoy.fechaCO,
@@ -595,6 +653,7 @@ router.get('/tesoreria', cacheAuto('tesoreria'), async (req, res) => {
     },
     cajas,
     topDeudores,
+    carteraCalculadaEn,   // LECTURAS-006
     warnings
   });
 });
@@ -823,14 +882,32 @@ router.get('/comercial/:comercialId', cacheAuto('comercial'), async (req, res) =
   const adminId = req.adminId || req.user.uid || req.user.id;
   const mes = rangoMesCO();
 
+  // ✅ LECTURAS-006: solo las órdenes/cotizaciones de ESTE comercial (creadas
+  // por él o asignadas a él), con dos consultas de igualdad unidas por id.
+  // Antes se leían las de toda la empresa y se filtraba en memoria. Mismo
+  // conjunto exacto. Si Firestore rechaza la consulta, camino anterior.
+  const delComercial = async (coleccion, campos) => {
+    const base = db.collection(coleccion).where('adminId', '==', adminId);
+    try {
+      const [a, b] = await Promise.all([
+        base.where('creadoPorId', '==', comercialId).select(...campos).get(),
+        base.where('comercialId', '==', comercialId).select(...campos).get()
+      ]);
+      const porId = new Map();
+      [...a.docs, ...b.docs].forEach(d => porId.set(d.id, { id: d.id, ...d.data() }));
+      return [...porId.values()];
+    } catch (e) {
+      console.warn(`[LECTURAS-006] comercial ${coleccion}: camino anterior —`, String(e.message).slice(0, 200));
+      const snap = await base.select(...campos).get();
+      return snap.docs.map(d => ({ id: d.id, ...d.data() }))
+        .filter(o => o.creadoPorId === comercialId || o.comercialId === comercialId);
+    }
+  };
+
   let ordenes = [];
   try {
-    const snap = await db.collection('orders').where('adminId', '==', adminId)
-      .select('estado', 'creadoPorId', 'comercialId', 'total', 'subtotal',
-              'montoPagado', 'createdAt', 'fechaCompletada', 'completadaEn')
-      .get();
-    ordenes = snap.docs.map(d => ({ id: d.id, ...d.data() }))
-      .filter(o => o.creadoPorId === comercialId || o.comercialId === comercialId);
+    ordenes = await delComercial('orders', ['estado', 'creadoPorId', 'comercialId', 'total', 'subtotal',
+      'montoPagado', 'createdAt', 'fechaCompletada', 'completadaEn']);
   } catch (e) { warnings.push('orders: ' + e.message); }
 
   // Vendido mes (completadas)
@@ -845,10 +922,8 @@ router.get('/comercial/:comercialId', cacheAuto('comercial'), async (req, res) =
   let cotizadoMes = 0;
   let cotizacionesAprobadas = 0;
   try {
-    const snap = await db.collection('cotizaciones').where('adminId', '==', adminId)
-      .select('creadoPorId', 'comercialId', 'createdAt', 'estado', 'totales')
-      .get();
-    cotizacionesMes = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+    const cotis = await delComercial('cotizaciones', ['creadoPorId', 'comercialId', 'createdAt', 'estado', 'totales']);   // LECTURAS-006
+    cotizacionesMes = cotis
       .filter(c => (c.creadoPorId === comercialId || c.comercialId === comercialId) &&
         dentroDeRango(c.createdAt, mes.inicioISO, mes.finISO));
     cotizadoMes = cotizacionesMes.reduce((s, c) => s + (Number(c.totales?.total) || 0), 0);
@@ -903,7 +978,7 @@ router.get('/comercial/:comercialId', cacheAuto('comercial'), async (req, res) =
 // caché por tenant+mes (5 min; el mes cerrado, 1 h), fallback si falta índice.
 // Solo lectura. No toca el caché de /admin.
 // ═════════════════════════════════════════════════════════════════════════════
-const TTL_OPERACION_ABIERTO = 5 * 60 * 1000;
+const TTL_OPERACION_ABIERTO = 30 * 60 * 1000;   // LECTURAS-006: antes 5 min; el botón Actualizar del dashboard fuerza el cálculo
 const TTL_OPERACION_CERRADO = 60 * 60 * 1000;
 const cacheOperacion = new Map(); // `${adminId}_${mes}` → { data, exp }
 
@@ -1079,6 +1154,7 @@ router.get('/operacion', async (req, res) => {
   const adminId = req.adminId || req.user.uid || req.user.id;
   const rango = rangoMesParam(req.query.mes);
   const clave = `${adminId}_${rango.mesCO}`;
+  if (req.query.refrescar === '1') cacheOperacion.delete(clave);   // LECTURAS-006
   const cached = cacheOperacion.get(clave);
   if (cached && Date.now() < cached.exp) return res.json(cached.data);
 

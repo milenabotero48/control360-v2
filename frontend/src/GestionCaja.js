@@ -636,14 +636,13 @@ export default function GestionCaja({ user }) {
 
   const getHeaders = () => ({ Authorization: `Bearer ${localStorage.getItem('token')}` });
 
+  // ✅ LECTURAS-006: esta llamada leía TODO el histórico de órdenes en cada
+  // apertura de Caja y después de cada movimiento. El backend no conoce el
+  // filtro cxcEstado y la respuesta llegaba en un formato que el modal no
+  // usa, así que la lista de "órdenes pendientes" nunca se mostró. Se deja
+  // vacía (mismo resultado en pantalla) hasta rehacerla con la cartera real.
   const cargarOrdenesPendientes = async () => {
-    try {
-      const h = getHeaders();
-      const { data } = await axios.get(`${API}/orders?cxcEstado=DEBE`, { headers: h });
-      setOrdenesPendientes(data || []);
-    } catch (e) {
-      console.error('Error cargando órdenes pendientes:', e);
-    }
+    setOrdenesPendientes([]);
   };
 
   // ── Ola 3: cuadre diario imprimible ─────────────────────────────────────

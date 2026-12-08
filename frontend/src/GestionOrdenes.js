@@ -76,6 +76,14 @@ const GestionOrdenes = ({ user }) => {
   const [ordenes, setOrdenes]           = useState([]);
   const [loading, setLoading]           = useState(true);
   const [buscar, setBuscar]             = useState('');
+  // ✅ LECTURAS-006: la búsqueda se envía al backend cuando se deja de
+  // escribir (400 ms), no en cada tecla. Borrar la búsqueda aplica de una vez.
+  const [buscarAplicado, setBuscarAplicado] = useState('');
+  useEffect(() => {
+    if (!buscar) { setBuscarAplicado(''); return undefined; }
+    const t = setTimeout(() => setBuscarAplicado(buscar), 400);
+    return () => clearTimeout(t);
+  }, [buscar]);
   const [filtroEstado, setFiltroEstado] = useState('');
   // ✅ ORDENES-FILTRO-EMPRESA-001: filtro por empresa que factura (auditar IVA)
   const [empresas, setEmpresas]         = useState([]);
@@ -111,7 +119,7 @@ const GestionOrdenes = ({ user }) => {
       if (filtroEstado) url += `estado=${filtroEstado}&`;
       if (filtroTipo) url += `tipoOrden=${filtroTipo}&`;
       if (filtroEmpresa) url += `empresaId=${filtroEmpresa}&`; // ✅ ORDENES-FILTRO-EMPRESA-001
-      if (buscar) url += `buscar=${encodeURIComponent(buscar)}&`;
+      if (buscarAplicado) url += `buscar=${encodeURIComponent(buscarAplicado)}&`;   // LECTURAS-006
       // Ola 3: pasar fechas al backend para que filtre ANTES del límite
       if (filtroDesde) url += `fechaDesde=${filtroDesde}&`;
       if (filtroHasta) url += `fechaHasta=${filtroHasta}&`;
@@ -128,7 +136,7 @@ const GestionOrdenes = ({ user }) => {
       setOffsetActual(offset);
     } catch { if (offset === 0) setOrdenes([]); }
     finally { setLoading(false); }
-  }, [filtroEstado, filtroTipo, filtroEmpresa, buscar, filtroDesde, filtroHasta, token]);
+  }, [filtroEstado, filtroTipo, filtroEmpresa, buscarAplicado, filtroDesde, filtroHasta, token]);   // LECTURAS-006
 
   useEffect(() => { cargarOrdenes(0); }, [cargarOrdenes]);
 

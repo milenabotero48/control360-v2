@@ -1,5 +1,33 @@
 const express = require('express');
 const router = express.Router();
+
+// ✅ LECTURAS-006: caché de la lista de órdenes para búsquedas (ver GET /).
+// Va al inicio del archivo: el router.use debe registrarse ANTES que las
+// rutas de escritura para enterarse de todas.
+const CACHE_LISTA_ORDENES = new Map(); // `${adminId}|${rol}` → { ordenes, exp }
+const TTL_LISTA_BUSQUEDA_MS = 60 * 1000;
+const MAX_ORDENES_TEXTO_RAPIDO = 300; // si hay más con createdAt en texto, camino completo
+
+const invalidarListaOrdenes = (adminId) => {
+  for (const k of CACHE_LISTA_ORDENES.keys()) if (k.startsWith(`${adminId}|`)) CACHE_LISTA_ORDENES.delete(k);
+};
+setInterval(() => {
+  const t = Date.now();
+  for (const [k, v] of CACHE_LISTA_ORDENES) if (v.exp < t) CACHE_LISTA_ORDENES.delete(k);
+}, 5 * 60 * 1000).unref();
+
+// Toda escritura en este router (crear, editar, avanzar, pagar, anular…)
+// deja la búsqueda en vivo para ese tenant.
+router.use((req, res, next) => {
+  if (req.method !== 'GET') {
+    res.on('finish', () => {
+      const a = req.adminId || req.user?.uid || req.user?.id;
+      if (a) invalidarListaOrdenes(a);
+    });
+  }
+  next();
+});
+
 const { db, admin } = require('../config/firebase');
 const jwt = require('jsonwebtoken');
 const { authenticate, validarTenant } = require('../middleware/auth');
@@ -777,6 +805,65 @@ const puedeManejarCaja = async (req) => {
 };
 
 // ══════════════════════════════════════════════════════════════════════════════
+// ✅ LECTURAS-006 (2026-12-08) — la lista de órdenes ya no lee todo el histórico
+// ─────────────────────────────────────────────────────────────────────────────
+// Antes, CADA llamada leía todas las órdenes del tenant (miles de documentos)
+// para mostrar 50: al abrir Órdenes, al volver del detalle, al cambiar de
+// página y en CADA TECLA del buscador.
+//
+// Ahora hay dos caminos con el MISMO resultado:
+//  · RÁPIDO (vista sin filtros, que es la más usada): Firestore entrega solo
+//    la ventana pedida, ordenada por createdAt, y el total sale de count()
+//    (1 lectura por cada 1.000 órdenes). Las órdenes con createdAt guardado
+//    como texto (antiguas) se leen aparte y se mezclan con el mismo criterio
+//    de orden de siempre. Si hay órdenes con createdAt de otro tipo o vacío,
+//    o la página llega al final del histórico, se usa el camino completo:
+//    así el resultado es idéntico al anterior en todos los casos.
+//  · COMPLETO (búsqueda o filtros): igual que antes. Las búsquedas reutilizan
+//    la lectura 60 s (el frontend además espera a que se termine de escribir).
+//    Cualquier escritura en /api/orders borra ese caché del tenant.
+// Índice: orders adminId ASC + createdAt DESC. Si falta, camino completo con
+// aviso [LECTURAS-006] en el log de Railway.
+// ══════════════════════════════════════════════════════════════════════════════
+// Mismo criterio de orden de siempre (más reciente primero).
+const segundosCreacion = (o) => o.createdAt?._seconds || new Date(o.createdAt || 0).getTime() / 1000;
+const compararRecientes = (a, b) => segundosCreacion(b) - segundosCreacion(a);
+
+// Camino rápido. Devuelve null cuando no puede garantizar el mismo resultado.
+const listaOrdenesRapida = async (adminId, offsetReal, limiteReal) => {
+  const { Timestamp } = admin.firestore;
+  const base = db.collection('orders').where('adminId', '==', adminId);
+  const conFecha = base.where('createdAt', '>=', Timestamp.fromMillis(0));
+  const conTexto = base.where('createdAt', '>=', '');
+  const [cTotal, cFecha, cTexto] = await Promise.all([
+    base.count().get(), conFecha.count().get(), conTexto.count().get()
+  ]);
+  const total = cTotal.data().count;
+  const nFecha = cFecha.data().count;
+  const nTexto = cTexto.data().count;
+  if (nFecha + nTexto !== total) return null;          // createdAt vacío u otro tipo
+  if (nTexto > MAX_ORDENES_TEXTO_RAPIDO) return null;
+  const ventana = offsetReal + limiteReal;
+  if (ventana >= nFecha) return null;                  // la página toca el final del histórico
+
+  // +10 cubre empates de createdAt en el borde de la página.
+  const [snapFecha, snapTexto] = await Promise.all([
+    conFecha.orderBy('createdAt', 'desc').limit(ventana + 10).get(),
+    nTexto > 0 ? conTexto.get() : Promise.resolve({ docs: [] })
+  ]);
+  const ordenes = [...snapFecha.docs, ...snapTexto.docs].map(d => ({ id: d.id, ...d.data() }));
+  // Empates: antes el orden de lectura era por id ascendente y el sort es estable.
+  ordenes.sort((a, b) => compararRecientes(a, b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return {
+    ordenes: ordenes.slice(offsetReal, offsetReal + limiteReal),
+    total,
+    offset: offsetReal,
+    limite: limiteReal,
+    hayMas: offsetReal + limiteReal < total
+  };
+};
+
+// ══════════════════════════════════════════════════════════════════════════════
 // GET /api/orders — Listar órdenes
 // ══════════════════════════════════════════════════════════════════════════════
 router.get('/', authenticate, async (req, res) => {
@@ -792,6 +879,19 @@ router.get('/', authenticate, async (req, res) => {
     const limiteReal = hayFiltroActivo ? 2000 : Math.min(parseInt(limite) || 50, 200);
     const offsetReal = parseInt(offset) || 0;
     const adminId = req.adminId || req.user?.uid || req.user?.id;
+    const rol = req.user.role;
+
+    // ✅ LECTURAS-006: camino rápido para la vista sin filtros (no aplica a
+    // mensajero ni taller, que ya leen un subconjunto pequeño).
+    if (!hayFiltroActivo && !empresaId && !['mensajero', 'taller'].includes(rol)) {
+      try {
+        const rapida = await listaOrdenesRapida(adminId, offsetReal, limiteReal);
+        if (rapida) return res.json(rapida);
+      } catch (eRap) {
+        if (!(eRap.code === 9 || /index/i.test(eRap.message || ''))) throw eRap;
+        console.warn('[LECTURAS-006] falta índice orders adminId+createdAt DESC — camino completo:', String(eRap.message).slice(0, 300));
+      }
+    }
 
     let query = db.collection('orders').where('adminId', '==', adminId);
 
@@ -806,16 +906,21 @@ router.get('/', authenticate, async (req, res) => {
         .where('estado', 'in', ['en_taller']);
     }
 
-    const snap = await query.get();
-    let ordenes = [];
-    snap.forEach(doc => ordenes.push({ id: doc.id, ...doc.data() }));
+    // ✅ LECTURAS-006: las búsquedas reutilizan la lectura completa 60 s.
+    const claveCache = `${adminId}|${rol}|${rol === 'mensajero' ? (req.adminId || req.user.uid) : ''}`;
+    let ordenes = null;
+    const enCache = buscar ? CACHE_LISTA_ORDENES.get(claveCache) : null;
+    if (enCache && enCache.exp > Date.now()) {
+      ordenes = enCache.ordenes.slice();
+    } else {
+      const snap = await query.get();
+      ordenes = [];
+      snap.forEach(doc => ordenes.push({ id: doc.id, ...doc.data() }));
 
-    // Ordenar en memoria (evita índices compuestos de Firestore)
-    ordenes.sort((a, b) => {
-      const fa = a.createdAt?._seconds || new Date(a.createdAt || 0).getTime() / 1000;
-      const fb = b.createdAt?._seconds || new Date(b.createdAt || 0).getTime() / 1000;
-      return fb - fa;
-    });
+      // Ordenar en memoria (evita índices compuestos de Firestore)
+      ordenes.sort(compararRecientes);
+      if (buscar) CACHE_LISTA_ORDENES.set(claveCache, { ordenes: ordenes.slice(), exp: Date.now() + TTL_LISTA_BUSQUEDA_MS });
+    }
     // Filtros ANTES del slice (Ola 3: antes el slice se aplicaba primero,
     // dejando invisible cualquier orden fuera del top-50 más recientes).
     if (buscar) {

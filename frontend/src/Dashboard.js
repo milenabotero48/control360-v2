@@ -7,7 +7,18 @@ const API = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 
 // ✅ DASHBOARD-001: 5 minutos. El backend cachea el bloque operativo 60 s,
 // así que refrescar más seguido no trae datos más frescos, solo cuesta lecturas.
-const REFRESCO_MS = 5 * 60 * 1000;
+// ✅ LECTURAS-006: decisión de Milena — el dashboard se calcula cada 30 min
+// (antes 5) y el botón "Actualizar" recalcula al instante.
+const REFRESCO_MS = 30 * 60 * 1000;
+
+// LECTURAS-006: "hace X min"
+const haceCuanto = (iso) => {
+  if (!iso) return '';
+  const min = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  if (min < 1) return 'hace un momento';
+  if (min < 60) return `hace ${min} min`;
+  return `hace ${Math.floor(min / 60)} h ${min % 60} min`;
+};
 
 // ─── HOOK RESPONSIVE ──────────────────────────────────────────────────────────
 const useIsMobile = () => {
@@ -145,15 +156,17 @@ const Dashboard = ({ user }) => {
   const [mostrarMetas, setMostrarMetas] = useState(false);
   const [metas, setMetas] = useState({ metaVentas: 25000000, metaDomicilios: 80, metaExtintores: 50 });
   const isMobile = useIsMobile();
+  const [actualizando, setActualizando] = useState(false);   // LECTURAS-006
+  const [refrescarToken, setRefrescarToken] = useState(0);   // LECTURAS-006: avisa a PanelOperacion
 
   const token = localStorage.getItem('token');
   const isAdmin = user?.role === 'admin';
 
-  const cargar = useCallback(async () => {
+  const cargar = useCallback(async (forzar = false) => {
     try {
       const headers = { Authorization: `Bearer ${token}` };
       const [r, rMetas] = await Promise.all([
-        axios.get(`${API}/dashboards/admin`, { headers }),
+        axios.get(`${API}/dashboards/admin${forzar === true ? '?refrescar=1' : ''}`, { headers }),   // LECTURAS-006
         axios.get(`${API}/configuracion/metas`, { headers }).catch(() => ({ data: {} }))
       ]);
       setData(r.data);
@@ -199,6 +212,14 @@ const Dashboard = ({ user }) => {
     };
   }, [cargarSiVisible]);
 
+  // LECTURAS-006: botón Actualizar — recalcula dashboard y operación del mes
+  const actualizarAhora = async () => {
+    setActualizando(true);
+    ultimaCargaRef.current = Date.now();
+    setRefrescarToken(t => t + 1);
+    try { await cargar(true); } finally { setActualizando(false); }
+  };
+
   const guardarMetas = async (m) => {
     setMetas(m);
     try {
@@ -227,19 +248,31 @@ const Dashboard = ({ user }) => {
             {new Date().toLocaleDateString('es-CO', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'America/Bogota' })}
           </p>
         </div>
-        {isAdmin && (
-          <button onClick={() => setMostrarMetas(true)}
-            style={{ padding: '10px 20px', background: 'linear-gradient(135deg,#667eea,#764ba2)', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
-            🎯 Configurar metas
+        {/* ✅ LECTURAS-006: hora del cálculo + botón Actualizar */}
+        <div style={{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', alignItems: isMobile ? 'stretch' : 'center', gap: 10 }}>
+          {data.calculadoEn && (
+            <span style={{ fontSize: 12, color: '#6b7280', textAlign: isMobile ? 'left' : 'right' }}>
+              Datos calculados {haceCuanto(data.calculadoEn)}
+            </span>
+          )}
+          <button onClick={actualizarAhora} disabled={actualizando}
+            style={{ padding: '10px 16px', background: '#fff', color: '#4f46e5', border: '1px solid #c7d2fe', borderRadius: 8, cursor: actualizando ? 'wait' : 'pointer', fontWeight: 700, fontSize: 13 }}>
+            {actualizando ? 'Actualizando…' : '↻ Actualizar'}
           </button>
-        )}
+          {isAdmin && (
+            <button onClick={() => setMostrarMetas(true)}
+              style={{ padding: '10px 20px', background: 'linear-gradient(135deg,#667eea,#764ba2)', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
+              🎯 Configurar metas
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Ola 3 Bloque 3: Panel de Alertas Inteligentes */}
       <PanelAlertasInteligentes />
 
       {/* ✅ OPER-GERENCIAL-001: operación del mes (solo admin) */}
-      {isAdmin && <PanelOperacion />}
+      {isAdmin && <PanelOperacion refrescarToken={refrescarToken} />}
 
       {/* ── PANEL DE ALERTAS (legacy del backend) ─────────────────────────── */}
       {data.alertas?.length > 0 && (

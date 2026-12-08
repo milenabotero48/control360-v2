@@ -23,6 +23,13 @@ app.use(express.urlencoded({ limit: '5mb', extended: true }));
 const { db }                     = require('./config/firebase');
 const { authenticate, validarTenant } = require('./middleware/auth.js');
 
+// ✅ LECTURAS-MEDIDOR-001: cuenta las lecturas de Firestore por ruta y empresa.
+// Va ANTES de las rutas para que cada consulta sepa de qué petición viene.
+// No cambia ninguna respuesta. Reporte: node scripts/ver-lecturas.js
+const medidorLecturas = require('./services/medidorLecturas');
+medidorLecturas.instalar(db);
+app.use(medidorLecturas.middleware);
+
 // ═════════════════════════════════════════════════════════════════════════════
 // RATE LIMITING — solo en el endpoint de login
 // ─────────────────────────────────────────────────────────────────────────────
