@@ -91,6 +91,8 @@ app.use('/api/proveedores', authenticate, require('./routes/proveedores'));
 app.use('/api/logistica', authenticate, require('./routes/logistics'));
 app.use('/api/dashboards', authenticate, require('./routes/dashboards'));
 app.use('/api/eri',       authenticate, require('./routes/eri'));
+// ✅ CIERRE-ANUAL-001: cierre de año (regularización, informes, candado) — solo admin
+app.use('/api/cierre',    authenticate, require('./routes/cierre'));
 // ✅ FINANZAS-ANALISIS-001: flujo de efectivo, indicadores y diagnóstico
 app.use('/api/finanzas',  authenticate, require('./routes/finanzas'));
 app.use('/api/reportes',  authenticate, require('./routes/reportes'));

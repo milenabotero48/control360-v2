@@ -74,10 +74,24 @@ router.get('/', async (req, res) => {
 });
 
 // ─── POST /api/cajas ──────────────────────────────────────────────────────────
+// ✅ CIERRE-ANUAL-001: devuelve el id si la empresa es del tenant, null si
+// viene vacío y false si no le pertenece (companies usa user_id).
+const empresaTitularValida = async (tenantId, empresaId) => {
+  if (!empresaId) return null;
+  const e = await db.collection('companies').doc(String(empresaId)).get();
+  return e.exists && e.data().user_id === tenantId ? e.id : false;
+};
+
 router.post('/', authenticate, validarTenant('cajas'), async (req, res) => {
   try {
-    const { nombre, tipo, saldo, responsable, banco, numeroCuenta, notas } = req.body;
+    const { nombre, tipo, saldo, responsable, banco, numeroCuenta, notas, empresaId } = req.body;
     if (!nombre?.trim()) return res.status(400).json({ error: 'Nombre requerido' });
+    // ✅ CIERRE-ANUAL-001: empresa titular (NIT) de la caja o cuenta — para los
+    // informes de saldos por empresa (exógena). El formulario ya enviaba
+    // empresaId ("Empresa asociada") pero al CREAR se descartaba; solo se
+    // guardaba al editar. Opcional: las cajas siguen siendo generales.
+    const titular = await empresaTitularValida(req.adminId || req.user.uid, empresaId);
+    if (titular === false) return res.status(400).json({ error: 'La empresa titular no pertenece a tu cuenta' });
 
     const nueva = {
       userId: req.adminId || req.user.uid,
@@ -88,6 +102,7 @@ router.post('/', authenticate, validarTenant('cajas'), async (req, res) => {
       banco: banco || '',
       numeroCuenta: numeroCuenta || '',
       notas: notas || '',
+      empresaId: titular || null,   // CIERRE-ANUAL-001
       activa: true,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
@@ -127,10 +142,23 @@ router.put('/:id', async (req, res) => {
     const ref = db.collection('cajas').doc(req.params.id);
     const doc = await ref.get();
     if (!doc.exists) return res.status(404).json({ error: 'Caja no encontrada' });
+    // ✅ SEG-CAJAS-PUT-001: la caja debe ser del tenant (antes no se validaba).
+    // Las cajas usan userId (no adminId), por eso no sirve validarTenant().
+    const tenantCaja = req.adminId || req.user.uid;
+    if (doc.data().userId !== tenantCaja) {
+      console.warn(`🔴 [SECURITY] ${tenantCaja} intentó editar cajas/${req.params.id}`);
+      return res.status(403).json({ error: 'No tienes acceso', codigo: 'TENANT_MISMATCH' });
+    }
 
     const update = { ...req.body, updatedAt: admin.firestore.FieldValue.serverTimestamp() };
     if (update.saldo !== undefined) update.saldo = Number(update.saldo);
     delete update.userId;
+    // ✅ CIERRE-ANUAL-001: empresa titular validada contra las empresas del tenant
+    if (update.empresaId !== undefined) {
+      const titular = await empresaTitularValida(tenantCaja, update.empresaId);
+      if (titular === false) return res.status(400).json({ error: 'La empresa titular no pertenece a tu cuenta' });
+      update.empresaId = titular || null;
+    }
 
     await ref.update(update);
 

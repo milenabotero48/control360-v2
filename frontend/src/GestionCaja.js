@@ -71,7 +71,8 @@ function ModalCaja({ caja, empresas, onSave, onClose }) {
 
           {empresas && empresas.length > 0 && (
             <div style={S.field}>
-              <label style={S.label}>Empresa asociada</label>
+              {/* ✅ CIERRE-ANUAL-001: es la empresa titular (NIT) para los informes de saldos de cajas y bancos */}
+              <label style={S.label}>Empresa titular (NIT) — para informes de cierre</label>
               <select style={S.select} value={form.empresaId || ''} onChange={e => set('empresaId', e.target.value)}>
                 <option value="">— Seleccionar empresa —</option>
                 {empresas.map(e => <option key={e.id} value={e.id}>{e.name || e.nombre}</option>)}

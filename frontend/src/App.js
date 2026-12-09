@@ -17,6 +17,7 @@ import GestionCotizaciones from './GestionCotizaciones';
 import ModuloERI from './ModuloERI';   // Ola 3
 // ✅ FINANZAS-ANALISIS-001: el ERI pasa a ser una pestaña dentro de Finanzas
 import ModuloFinanzas from './ModuloFinanzas';
+import CierreAnual from './CierreAnual';   // ✅ CIERRE-ANUAL-001
 import ModuloReportes from './ModuloReportes'; // Ola 3 Bloque 2
 import CampanaAlertas from './CampanaAlertas'; // Ola 3 Bloque 3
 import GestionCaja from './GestionCaja';
@@ -70,6 +71,8 @@ const TODOS_LOS_MODULOS = [
   { key: 'cxp',         label: 'CxP',           icon: '📋', modulo: 'cxp' },
   { key: 'eri',         label: 'Finanzas',      icon: '📈', modulo: 'eri' },
   { key: 'reportes',    label: 'Reportes',      icon: '📉', modulo: 'reportes' },
+  // ✅ CIERRE-ANUAL-001: cierre de año (regularización, informes, candado) — solo admin
+  { key: 'cierre',      label: 'Cierre de año', icon: '🗓️', modulo: 'cierre', nuevo: true },
   { key: 'config',      label: 'Mi Empresa',    icon: '🏢', modulo: 'mi_empresa' },
   { key: 'usuarios',    label: 'Usuarios',      icon: '👤', modulo: 'usuarios' },
 ];
@@ -80,7 +83,7 @@ const NAV_GRUPOS = {
     { grupo: 'Principal',      modulos: ['admin'] },
     { grupo: 'Operaciones',    modulos: ['ordenes', 'cotizaciones', 'clientes', 'comercial', 'vencimientos', 'productos', 'proveedores'] },
     { grupo: 'Ejecución',      modulos: ['logistica', 'taller', 'qr'] },
-    { grupo: 'Finanzas',       modulos: ['caja', 'egresos', 'compras', 'cxc', 'cxp', 'eri', 'reportes'] },
+    { grupo: 'Finanzas',       modulos: ['caja', 'egresos', 'compras', 'cxc', 'cxp', 'eri', 'reportes', 'cierre'] },   // CIERRE-ANUAL-001
     // ✅ Recursos: lo que la empresa TIENE y con quién CUENTA. Se separa de
     // Finanzas porque son maestros, no movimientos — pero alimentan el ERI.
     { grupo: 'Recursos',       modulos: ['empleados', 'vehiculos'] },
@@ -631,6 +634,7 @@ export default function AppRoot() {
           {currentPage === 'qr'           && <GestionQR user={user} />}
           {currentPage === 'eri'          && user.role === 'admin' && <ModuloFinanzas user={user} onNavegar={(k) => setCurrentPage(k)} />}
           {currentPage === 'reportes'     && user.role === 'admin' && <ModuloReportes user={user} />}
+          {currentPage === 'cierre'       && user.role === 'admin' && <CierreAnual user={user} onNavegar={(k) => setCurrentPage(k)} />}{/* CIERRE-ANUAL-001 */}
           {currentPage === 'suscriptores' && user?.superAdmin === true && <PanelSuscriptores user={user} />}
           {/* ✅ NOVEDADES-001 */}
           {currentPage === 'novedades' && user?.superAdmin === true && (
