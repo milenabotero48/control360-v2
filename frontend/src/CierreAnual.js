@@ -23,7 +23,7 @@ const NIVEL = {
 };
 const MODULO_LABEL = {
   ordenes: 'Órdenes', vencimientos: 'Vencimientos', egresos: 'Egresos', proveedores: 'Proveedores',
-  caja: 'Caja', productos: 'Productos',
+  caja: 'Caja', productos: 'Productos', cxc: 'CxC',
 };
 const haceCuanto = (iso) => {
   if (!iso) return '';
@@ -58,13 +58,20 @@ function TarjetaAlerta({ a, empresaSel, empresas, onNavegar, isMobile }) {
   const c = NIVEL[a.nivel] || NIVEL.advertencia;
   const dato = empresaSel === 'todas' ? { cantidad: a.cantidad, monto: a.monto } : (a.porEmpresa[empresaSel] || { cantidad: 0, monto: 0 });
   if (!dato.cantidad) return null;
-  const filas = empresaSel === 'todas' ? a.muestra : a.muestra.filter(f => (f.empresaId || '_sin_empresa') === empresaSel);
-  const nombreEmpresa = (id) => (empresas.find(e => e.id === id) || {}).nombre || (id ? '' : 'Sin empresa');
+  // CIERRE-ANUAL-002: las filas de cartera traen `empresas` (un cliente puede deberle a varias)
+  const deEmpresa = (f) => Array.isArray(f.empresas) ? f.empresas.includes(empresaSel) : (f.empresaId || '_sin_empresa') === empresaSel;
+  const filas = empresaSel === 'todas' ? a.muestra : a.muestra.filter(deEmpresa);
+  const nombreEmpresa = (f) => {
+    if (Array.isArray(f.empresas) && f.empresas.length > 1) return 'Varias';
+    const id = f.empresaId;
+    return (empresas.find(e => e.id === id) || {}).nombre || (id ? '' : 'Sin empresa');
+  };
   const columnas = filas[0]
-    ? Object.keys(filas[0]).filter(k => !['id', 'empresaId', 'sinCliente'].includes(k))
+    ? Object.keys(filas[0]).filter(k => !['id', 'empresaId', 'empresas', 'sinCliente'].includes(k))
     : [];
   const encabezado = { numeroOrden: 'Orden', cliente: 'Cliente', fecha: 'Fecha', total: 'Valor', estado: 'Estado', formaPago: 'Forma de pago',
-    numero: 'N°', proveedor: 'Proveedor', concepto: 'Concepto', nombre: 'Nombre', tipo: 'Tipo', banco: 'Banco', saldo: 'Saldo', stock: 'Existencias', precioCosto: 'Costo' };
+    numero: 'N°', proveedor: 'Proveedor', concepto: 'Concepto', nombre: 'Nombre', tipo: 'Tipo', banco: 'Banco', saldo: 'Saldo', stock: 'Existencias', precioCosto: 'Costo',
+    nit: 'NIT', diasVencido: 'Días', ordenes: 'Órdenes' };
   const celda = (k, v) => (['total', 'saldo', 'precioCosto'].includes(k) ? fmtCop(v) : (v ?? '—'));
 
   return (
@@ -110,7 +117,7 @@ function TarjetaAlerta({ a, empresaSel, empresas, onNavegar, isMobile }) {
               {filas.map(f => (
                 <tr key={f.id} style={{ borderTop: '1px solid #f1f5f9' }}>
                   {columnas.map(k => <td key={k} style={{ padding: '7px 10px', color: '#0f172a', whiteSpace: 'nowrap' }}>{celda(k, f[k])}</td>)}
-                  {empresas.length > 1 && <td style={{ padding: '7px 10px', color: '#64748b', whiteSpace: 'nowrap' }}>{nombreEmpresa(f.empresaId)}</td>}
+                  {empresas.length > 1 && <td style={{ padding: '7px 10px', color: '#64748b', whiteSpace: 'nowrap' }}>{nombreEmpresa(f)}</td>}
                 </tr>
               ))}
             </tbody>
@@ -287,6 +294,33 @@ export default function CierreAnual({ user, onNavegar }) {
 
       {error && <div style={{ background: '#fef2f2', color: '#b91c1c', padding: 12, borderRadius: 10, marginBottom: 14 }}>{error}</div>}
       {cargando && !data && <div style={{ padding: 50, textAlign: 'center', color: '#64748b' }}>Revisando el año… puede tardar unos segundos.</div>}
+
+      {/* ✅ CIERRE-ANUAL-002: recordatorio permanente de cartera (pedido de Milena) */}
+      {data && (() => {
+        const cxc = data.alertas.find(x => x.id === 'CXC_POR_CONCILIAR');
+        const fin = new Date(`${anio}-12-31T23:59:59-05:00`).getTime();
+        const dias = Math.max(0, Math.ceil((fin - Date.now()) / 86400000));
+        return (
+          <div style={{ background: 'linear-gradient(135deg,#1e1b4b,#4338ca)', color: '#fff', borderRadius: 14, padding: isMobile ? 14 : '16px 20px', marginBottom: 16, display: 'flex', flexDirection: isMobile ? 'column' : 'row', gap: 12, alignItems: isMobile ? 'stretch' : 'center' }}>
+            <div style={{ textAlign: 'center', minWidth: 90 }}>
+              <div style={{ fontSize: 30, fontWeight: 900, lineHeight: 1 }}>{dias}</div>
+              <div style={{ fontSize: 11, opacity: 0.85 }}>{dias === 1 ? 'día para el cierre' : 'días para el cierre'}</div>
+            </div>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontWeight: 800, fontSize: 15 }}>Revisa las CxC antes de terminar el período contable</div>
+              <div style={{ fontSize: 12.5, opacity: 0.9, marginTop: 3 }}>
+                Registra los abonos recibidos y ajusta los saldos de los clientes. Factura todo lo pendiente: lo que quede en cartera al 31 de diciembre es lo que se reporta.
+                {cxc && cxc.cantidad > 0 && <> Hoy: <b>{fmtN(cxc.cantidad)} cliente(s)</b> con saldo por <b>{fmtCop(cxc.monto)}</b>{cxc.resumen?.mas90 ? <>, {fmtN(cxc.resumen.mas90)} con más de 90 días</> : null}.</>}
+              </div>
+            </div>
+            {onNavegar && (
+              <button onClick={() => onNavegar('cxc')} style={{ padding: '9px 14px', borderRadius: 8, border: 'none', background: '#fff', color: '#3730a3', fontWeight: 800, fontSize: 13, cursor: 'pointer', whiteSpace: 'nowrap' }}>
+                Ir a CxC →
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       {data && tab === 'regularizacion' && (
         <>

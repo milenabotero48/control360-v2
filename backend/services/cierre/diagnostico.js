@@ -27,6 +27,7 @@
 const { db, admin } = require('../../config/firebase');
 const { pagoPendienteValidacion } = require('../validacionPagos');
 const { esItemConVencimiento } = require('../vencimientosService');
+const { carteraPorCliente } = require('../carteraService');   // CIERRE-ANUAL-002: misma regla de CxC y Anny
 
 const { Timestamp } = admin.firestore;
 const TTL_MS = 10 * 60 * 1000;
@@ -180,6 +181,11 @@ async function calcular(adminId, anio) {
     bancosSinCuenta: nuevaAlerta('BANCOS_SIN_NUMERO', 'advertencia', 'Cuentas bancarias sin número de cuenta',
       'El informe de saldos en bancos pide banco y número de cuenta.',
       'caja', 'Completa banco y número de cuenta'),
+    // ✅ CIERRE-ANUAL-002 (pedido de Milena): alerta permanente de cartera.
+    // Regla única de CxC (services/carteraService.js): saldo por factura.
+    cxcRevisar: nuevaAlerta('CXC_POR_CONCILIAR', 'critico', 'Cartera por revisar antes del cierre',
+      'Revisa las cuentas por cobrar: registra los abonos recibidos y ajusta los saldos de los clientes antes de terminar el período contable. Este saldo es el que sale en el informe de CxC al 31 de diciembre.',
+      'cxc', 'Registra abonos y ajusta saldos'),
     stockNegativo: nuevaAlerta('INVENTARIO_NEGATIVO', 'critico', 'Productos con existencias negativas',
       'Un inventario negativo indica salidas sin compra registrada. Haz el conteo físico y ajusta.',
       'productos', 'Conteo físico y ajuste en Inventario'),
@@ -295,6 +301,45 @@ async function calcular(adminId, anio) {
       m.alertas.push({ nivel: 'advertencia', texto: 'Sin nómina registrada' });
     }
   });
+
+  // ── Cartera (CxC) ── CIERRE-ANUAL-002
+  try {
+    const { clientes } = await carteraPorCliente(adminId);
+    let mas90 = 0, sinNit = 0;
+    const filas = [];
+    for (const c of clientes) {
+      if (!(c.totalPendiente > 0)) continue;
+      if (c.diasVencido > 90) mas90 += 1;
+      if (!String(c.clienteNit || '').trim()) sinNit += 1;
+      // Desglose por empresa: el saldo de cada orden va a la empresa que facturó.
+      const porEmp = {};
+      c.ordenes.forEach(o => { const k = o.empresaId || '_sin_empresa'; porEmp[k] = (porEmp[k] || 0) + (o.saldoPendiente || 0); });
+      Object.entries(porEmp).forEach(([emp, saldo]) => {
+        const k = emp;
+        A.cxcRevisar.porEmpresa[k] = A.cxcRevisar.porEmpresa[k] || { cantidad: 0, monto: 0 };
+        A.cxcRevisar.porEmpresa[k].cantidad += 1;
+        A.cxcRevisar.porEmpresa[k].monto += saldo;
+      });
+      A.cxcRevisar.cantidad += 1;
+      A.cxcRevisar.monto += c.totalPendiente;
+      filas.push({
+        id: c.clienteId, cliente: c.clienteNombre || '', nit: c.clienteNit || '—',
+        saldo: Math.round(c.totalPendiente), diasVencido: c.diasVencido, ordenes: c.ordenes.length,
+        // empresas: para filtrar por empresa en pantalla (un cliente puede deberle a varias)
+        empresas: Object.keys(porEmp),
+        empresaId: Object.keys(porEmp).length === 1 && Object.keys(porEmp)[0] !== '_sin_empresa' ? Object.keys(porEmp)[0] : null
+      });
+    }
+    filas.sort((a, b) => b.saldo - a.saldo);
+    A.cxcRevisar.muestra = filas.slice(0, MUESTRA_MAX);
+    A.cxcRevisar.resumen = { clientes: A.cxcRevisar.cantidad, mas90, sinNit };
+    if (A.cxcRevisar.cantidad) {
+      A.cxcRevisar.detalle += ` ${mas90} cliente(s) con más de 90 días.` + (sinNit ? ` ${sinNit} sin NIT: complétalo en Clientes para el informe por tercero.` : '');
+    }
+  } catch (e) {
+    console.warn('[CIERRE-ANUAL] cartera:', e.message);
+    A.cxcRevisar.error = 'No se pudo revisar la cartera en este momento';
+  }
 
   // ── Cajas ──
   snapCajas.forEach(d => {
