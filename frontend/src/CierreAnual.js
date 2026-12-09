@@ -11,6 +11,7 @@
 // ============================================================
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import axios from 'axios';
+import CierreInformes from './CierreInformes';   // CIERRE-ANUAL-003
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 
@@ -355,14 +356,15 @@ export default function CierreAnual({ user, onNavegar }) {
         </>
       )}
 
-      {data && tab !== 'regularizacion' && (
+      {/* ✅ CIERRE-ANUAL-003: paso 2 — informes al corte */}
+      {tab === 'informes' && <CierreInformes anio={anio} isMobile={isMobile} />}
+
+      {tab === 'cierre' && (
         <div style={{ background: '#fff', borderRadius: 14, padding: 28, textAlign: 'center', boxShadow: '0 1px 3px rgba(15,23,42,.08)' }}>
-          <div style={{ fontSize: 34 }}>{tab === 'informes' ? '📊' : '🔒'}</div>
-          <h3 style={{ margin: '8px 0 6px', color: '#0f172a' }}>{tab === 'informes' ? 'Informes al corte' : 'Cierre del período'}</h3>
+          <div style={{ fontSize: 34 }}>🔒</div>
+          <h3 style={{ margin: '8px 0 6px', color: '#0f172a' }}>Cierre del período</h3>
           <p style={{ margin: 0, color: '#64748b', fontSize: 13 }}>
-            {tab === 'informes'
-              ? 'CxC y CxP por tercero, saldos de cajas y bancos, inventario valorizado y ERI mes a mes, por empresa y exportables a Excel. Disponible en la próxima actualización.'
-              : 'Foto congelada de saldos al 31 de diciembre y bloqueo de fechas del año. Disponible en la próxima actualización.'}
+            Foto de saldos al 31 de diciembre y bloqueo de fechas del año. Disponible en la próxima actualización.
           </p>
         </div>
       )}
