@@ -920,6 +920,12 @@ function SeccionVencidos({ lista = [], onLlamar, onRefrescar, esAdmin = false })
                     🏢 Prometió venir y no vino
                   </span>
                 )}
+                {/* ✅ CIERRE-POR-EQUIPO-001: vino, pero no trajo estos equipos */}
+                {v.vinoParcial && (
+                  <span style={{ background: '#ecfeff', color: '#0e7490', fontWeight: 800, fontSize: 10, padding: '3px 8px', borderRadius: 8 }}>
+                    🏢 Vino el {fechaBonita(v.vinoParcial.fecha)}{v.vinoParcial.numeroOrden ? ` (orden #${v.vinoParcial.numeroOrden})` : ''} — faltaron estos equipos
+                  </span>
+                )}
                 {/* ✅ LUCY-HUERFANOS-003: Lucy no pudo ni intentarlo */}
                 {v.lucyNoPudo && (
                   <span style={{ background: '#fef2f2', color: '#b91c1c', fontWeight: 800, fontSize: 10, padding: '3px 8px', borderRadius: 8 }}>

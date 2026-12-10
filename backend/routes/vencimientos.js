@@ -1591,11 +1591,21 @@ router.get('/historial/:clienteId', async (req, res) => {
     // originaron y cambios de fecha que NO salieron de una llamada (los de
     // telemercadeo ya están arriba, en comercial_llamadas).
     const delCliente = (filas || []).filter(v => v.clienteId === clienteId);
+    // ✅ CIERRE-POR-EQUIPO-001: historial de EQUIPOS por servicio — qué llevó
+    // en cada orden (base para la hoja de vida por activo de la Fase 2 / QR).
+    const equiposPorOrden = new Map();
+    delCliente.forEach(v => {
+      if (!v.ordenId) return;
+      const lista = equiposPorOrden.get(v.ordenId) || [];
+      lista.push(`${Number(v.cantidadOriginal || v.cantidad) || 1}× ${v.descripcionEquipo || 'equipo'}`);
+      equiposPorOrden.set(v.ordenId, lista);
+    });
     const ordenesVistas = new Set();
     delCliente.forEach(v => {
       if (v.ordenId && !ordenesVistas.has(v.ordenId)) {
         ordenesVistas.add(v.ordenId);
         const f = v.fechaUltimaRecarga || (v.mesServicio ? `${v.mesServicio}-01` : null);
+        const equipos = equiposPorOrden.get(v.ordenId) || [];
         eventos.push({
           id: `or-${v.ordenId}`,
           canal: 'sistema',
@@ -1605,10 +1615,25 @@ router.get('/historial/:clienteId', async (req, res) => {
           quien: 'Sistema',
           resultado: 'servicio',
           texto: `Servicio facturado${v.numeroOrden ? ` · orden ${v.numeroOrden}` : ''}`,
-          detalle: v.mesServicio ? `Servicio de ${v.mesServicio}` : null,
+          detalle: [v.mesServicio ? `Servicio de ${v.mesServicio}` : null, equipos.length ? equipos.join(' · ') : null].filter(Boolean).join(' — ') || null,
           notas: null,
         });
       }
+      // Atenciones parciales: la orden cubrió solo parte de este equipo
+      (Array.isArray(v.atencionesParciales) ? v.atencionesParciales : []).forEach((a, i) => {
+        eventos.push({
+          id: `ap-${v.id}-${i}`,
+          canal: 'sistema',
+          fecha: a.mesServicio ? `${a.mesServicio}-01` : null,
+          hora: null,
+          ms: a.mesServicio ? tsMs(`${a.mesServicio}-01T12:00:00-05:00`) : 0,
+          quien: 'Sistema',
+          resultado: 'servicio_parcial',
+          texto: 'Atendido en parte',
+          detalle: `${v.descripcionEquipo || 'Equipo'}: ${a.atendidos} atendido(s), ${a.restante} siguen pendientes`,
+          notas: null,
+        });
+      });
       (Array.isArray(v.reprogramaciones) ? v.reprogramaciones : []).forEach((r, i) => {
         if (r.origen === 'telemercadeo') return;
         eventos.push({

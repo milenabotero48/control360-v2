@@ -46,6 +46,8 @@ const { db, admin } = require('../config/firebase');
 // retiramos vencimientos hay que invalidarla, o la orden recién creada no
 // aparecería hasta que expire el TTL.
 const cacheVenc = require('./vencimientosCache');
+// ✅ CIERRE-POR-EQUIPO-001: cerrar por tipo y cantidad, no todo el cliente
+const { emparejarOrden } = require('./vencimientosEmparejar');
 
 // ─── Palabras que identifican un ítem con vencimiento ────────────────────────
 // Se buscan en la categoría Y en el nombre: los suscriptores nombran sus
@@ -276,7 +278,10 @@ const auditarFallo = async (adminId, ordenId, mensaje) => {
 // perseguirse: queda RENOVADO. Sin esto, la campaña del mes arrastraría
 // clientes que ya vinieron.
 // ═════════════════════════════════════════════════════════════════════════════
-const cerrarCiclosAnteriores = async (adminId, { clienteId, telefono, sucursal, ordenId, mesServicio }) => {
+// ✅ CIERRE-POR-EQUIPO-001: `equiposOrden` ([{descripcion, cantidad}], los
+// mismos que generan el vencimiento nuevo) decide QUÉ se cierra. Si no viene,
+// o no hay datos de equipo, se cierra todo lo pendiente (regla anterior).
+const cerrarCiclosAnteriores = async (adminId, { clienteId, telefono, sucursal, ordenId, mesServicio, equiposOrden }) => {
   try {
     const telNorm = normalizarTelefono(telefono);
     if (!telNorm && !clienteId) return { cerrados: 0 };
@@ -311,33 +316,62 @@ const cerrarCiclosAnteriores = async (adminId, { clienteId, telefono, sucursal, 
 
     if (!candidatos.size) return { cerrados: 0 };
 
-    const batch = db.batch();
-    let cerrados = 0;
-
+    // Pendientes que esta orden puede cubrir
+    const elegibles = [];
     candidatos.forEach(doc => {
       const v = doc.data();
       if (!v.fechaVencimiento) return;
       if (v.fechaVencimiento > limite) return;                 // aún vigente
       if (!mismaSucursal(sucursal, v.sucursal)) return;        // otra sede
       if (v.ordenId === ordenId) return;                       // el que acaba de nacer
+      elegibles.push(doc);
+    });
+    if (!elegibles.length) return { cerrados: 0 };
 
-      batch.update(doc.ref, {
+    // ✅ CIERRE-POR-EQUIPO-001: qué equipos de la orden cubren qué pendientes
+    const plan = Array.isArray(equiposOrden) && equiposOrden.length
+      ? emparejarOrden(equiposOrden, elegibles.map(d => ({ id: d.id, ...d.data() })))
+      : { modo: 'cliente', cerrar: elegibles.map(d => d.id), parciales: [], sinEmparejar: [] };
+    const porId = new Map(elegibles.map(d => [d.id, d]));
+
+    const batch = db.batch();
+    let cerrados = 0;
+    const ts = admin.firestore.FieldValue.serverTimestamp();
+
+    plan.cerrar.forEach(id => {
+      batch.update(porId.get(id).ref, {
         gestionado: true,
         estadoCiclo: 'RENOVADO',
         cerradoPorOrdenId: ordenId || null,
         cerradoMotivo: 'servicio_facturado',
-        cerradoAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        cerradoModo: plan.modo,              // 'equipo' | 'cliente' (sin datos de equipo)
+        cerradoAt: ts,
+        updatedAt: ts,
       });
       cerrados++;
     });
 
-    if (cerrados) {
+    // Atendido en parte: la cantidad que falta sigue vencida en el mismo registro.
+    plan.parciales.forEach(({ id, atendidos, restante }) => {
+      const v = porId.get(id).data();
+      batch.update(porId.get(id).ref, {
+        cantidad: restante,
+        cantidadOriginal: v.cantidadOriginal || v.cantidad || (atendidos + restante),
+        atencionesParciales: admin.firestore.FieldValue.arrayUnion({
+          ordenId: ordenId || null, atendidos, restante, mesServicio: mesServicio || null,
+        }),
+        // Para poder deshacerlo si la orden se anula (consulta array-contains)
+        atencionParcialOrdenIds: admin.firestore.FieldValue.arrayUnion(ordenId || null),
+        updatedAt: ts,
+      });
+    });
+
+    if (cerrados || plan.parciales.length) {
       await batch.commit();
       cacheVenc.invalidar(adminId);
-      console.log(`[VENC-CICLO] Orden ${ordenId}: ${cerrados} ciclo(s) anterior(es) cerrado(s)`);
+      console.log(`[VENC-CICLO] Orden ${ordenId}: ${cerrados} cerrado(s), ${plan.parciales.length} parcial(es), ${plan.sinEmparejar.length} siguen vencidos (modo ${plan.modo})`);
     }
-    return { cerrados };
+    return { cerrados, parciales: plan.parciales.length, sinEmparejar: plan.sinEmparejar.length, modo: plan.modo };
   } catch (e) {
     console.error('[VENC-CICLO] Error cerrando ciclos anteriores:', e.message);
     return { cerrados: 0, error: e.message };
@@ -443,6 +477,8 @@ const crearVencimientosDeOrden = async (adminId, orden = {}, opciones = {}) => {
         sucursal: orden.sucursal || orden.sucursalDireccion || null,
         ordenId,
         mesServicio,
+        // ✅ CIERRE-POR-EQUIPO-001: los equipos que trajo esta orden
+        equiposOrden: aCrear.map(e => ({ descripcion: e.descripcion, cantidad: e.cantidad })),
       });
     }
 
@@ -460,6 +496,59 @@ const crearVencimientosDeOrden = async (adminId, orden = {}, opciones = {}) => {
 // Solo toca los vencimientos con origenDato 'orden' que apunten a ESTA orden:
 // los importados manualmente jamás se borran desde acá.
 // ═════════════════════════════════════════════════════════════════════════════
+// ✅ CIERRE-POR-EQUIPO-001: si se anula la orden, los vencimientos que ella
+// cerró vuelven a quedar pendientes y las cantidades descontadas se devuelven.
+// Antes la anulación solo retiraba los vencimientos NUEVOS y los ciclos que
+// había cerrado quedaban cerrados sin servicio real.
+const reabrirLoCerradoPorOrden = async (adminId, ordenId) => {
+  try {
+    const FV = admin.firestore.FieldValue;
+    const [cerradosSnap, parcialesSnap] = await Promise.all([
+      db.collection('vencimientos').where('adminId', '==', adminId).where('cerradoPorOrdenId', '==', ordenId).get(),
+      db.collection('vencimientos').where('adminId', '==', adminId).where('atencionParcialOrdenIds', 'array-contains', ordenId).get(),
+    ]);
+    if (cerradosSnap.empty && parcialesSnap.empty) return { reabiertos: 0, restaurados: 0 };
+    const batch = db.batch();
+    let reabiertos = 0, restaurados = 0;
+    cerradosSnap.docs.forEach(d => {
+      if (d.data().estadoCiclo !== 'RENOVADO') return; // otro desenlace posterior manda
+      batch.update(d.ref, {
+        gestionado: false,
+        estadoCiclo: FV.delete(),
+        cerradoPorOrdenId: FV.delete(),
+        cerradoMotivo: FV.delete(),
+        cerradoModo: FV.delete(),
+        cerradoAt: FV.delete(),
+        reabiertoPorAnulacion: { ordenId, fecha: new Date().toISOString() },
+        updatedAt: FV.serverTimestamp(),
+      });
+      reabiertos++;
+    });
+    parcialesSnap.docs.forEach(d => {
+      const v = d.data();
+      const quitar = (v.atencionesParciales || []).filter(a => a.ordenId === ordenId);
+      const devolver = quitar.reduce((t, a) => t + (Number(a.atendidos) || 0), 0);
+      batch.update(d.ref, {
+        cantidad: (Number(v.cantidad) || 0) + devolver,
+        atencionesParciales: (v.atencionesParciales || []).filter(a => a.ordenId !== ordenId),
+        atencionParcialOrdenIds: FV.arrayRemove(ordenId),
+        updatedAt: FV.serverTimestamp(),
+      });
+      restaurados++;
+    });
+    if (reabiertos || restaurados) {
+      await batch.commit();
+      cacheVenc.invalidar(adminId);
+      console.log(`[VENC-CICLO] Orden ${ordenId} anulada: ${reabiertos} reabierto(s), ${restaurados} cantidad(es) devuelta(s)`);
+    }
+    return { reabiertos, restaurados };
+  } catch (e) {
+    console.error('[VENC-CICLO] No se pudo reabrir lo cerrado por la orden anulada:', e.message);
+    await auditarFallo(adminId, ordenId, `reapertura tras anulación: ${e.message}`);
+    return { reabiertos: 0, restaurados: 0, error: e.message };
+  }
+};
+
 const anularVencimientosDeOrden = async (adminId, ordenId) => {
   try {
     if (!adminId || !ordenId) return { eliminados: 0 };
@@ -468,7 +557,7 @@ const anularVencimientosDeOrden = async (adminId, ordenId) => {
       .where('adminId', '==', adminId)
       .where('ordenId', '==', ordenId)
       .get();
-    if (snap.empty) return { eliminados: 0 };
+    if (snap.empty) return { eliminados: 0, ...(await reabrirLoCerradoPorOrden(adminId, ordenId)) };
 
     const batch = db.batch();
     let eliminados = 0;
@@ -483,7 +572,9 @@ const anularVencimientosDeOrden = async (adminId, ordenId) => {
       cacheVenc.invalidar(adminId);
       console.log(`[VENC] Orden ${ordenId} anulada: ${eliminados} vencimientos retirados`);
     }
-    return { eliminados };
+    // ✅ CIERRE-POR-EQUIPO-001: deshacer lo que esta orden cerró o descontó
+    const reabiertos = await reabrirLoCerradoPorOrden(adminId, ordenId);
+    return { eliminados, ...reabiertos };
   } catch (e) {
     console.error('[VENC] Error anulando vencimientos:', e.message);
     await auditarFallo(adminId, ordenId, `anulación: ${e.message}`);

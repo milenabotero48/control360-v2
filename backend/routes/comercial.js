@@ -481,6 +481,28 @@ router.post('/prospectos/importar', async (req, res) => {
 //            2) 🔥 VENCIDOS del mes (retención — plata casi segura)
 //            3) en gestión con reintento para hoy   4) nuevos
 // ═════════════════════════════════════════════════════════════════════════════
+// ✅ CIERRE-POR-EQUIPO-001: órdenes creadas en el mes, consultadas por fecha.
+// Antes: `.limit(3000)` sobre TODO el historial del tenant, sin orden por fecha
+// — con más de 3.000 órdenes en total, las de este mes podían quedar fuera.
+// `createdAt` existe como Timestamp y como texto según quién creó la orden:
+// Firestore filtra por tipo y no avisa, así que se consultan las dos formas.
+// Sin índice (adminId + createdAt) vuelve al camino anterior y lo avisa en el log.
+const ordenesDelMes = async (adminId, mesAct) => {
+  const desdeTxt = `${mesAct}-01`;
+  const desdeTs = admin.firestore.Timestamp.fromDate(new Date(`${desdeTxt}T05:00:00Z`)); // 00:00 Colombia
+  try {
+    const [a, b] = await Promise.all([
+      db.collection('orders').where('adminId', '==', adminId).where('createdAt', '>=', desdeTs).get(),
+      db.collection('orders').where('adminId', '==', adminId).where('createdAt', '>=', desdeTxt).get(),
+    ]);
+    return [...a.docs, ...b.docs];
+  } catch (e) {
+    console.warn(`[CIERRE-POR-EQUIPO-001] Falta índice orders adminId + createdAt; camino anterior: ${e.message}`);
+    const snap = await db.collection('orders').where('adminId', '==', adminId).limit(3000).get();
+    return snap.docs;
+  }
+};
+
 router.get('/mi-dia', async (req, res) => {
   try {
     const adminId = getAdminId(req);
@@ -705,13 +727,20 @@ router.get('/mi-dia', async (req, res) => {
       // equipos — Michelle compara antes de llamar si son los mismos equipos.
       if (vencidos.length) {
         const idsSet = new Set(vencidos.map(v => v.clienteId));
+        // ✅ CIERRE-POR-EQUIPO-001: también por celular — la orden pudo
+        // quedar a nombre de un registro duplicado del mismo cliente.
+        const telsSet = new Set(vencidos.map(v => normalizarTelefono(v.telefono)).filter(Boolean));
         const mesAct = hoy.slice(0, 7);
-        const ordsSnap = await db.collection('orders')
-          .where('adminId', '==', adminId).limit(3000).get();
+        const ordsDocs = await ordenesDelMes(adminId, mesAct);
         const porClienteOrd = new Map();
-        ordsSnap.docs.forEach(d => {
+        const porTelOrd = new Map();
+        ordsDocs.forEach(d => {
           const o = d.data();
-          if (o.estado === 'anulada' || !o.clienteId || !idsSet.has(o.clienteId)) return;
+          if (o.estado === 'anulada') return;
+          const telO = normalizarTelefono(o.clienteCelular || o.clienteTelefono || o.telefono || o.cliente?.telefono || o.cliente?.celular);
+          const porId = o.clienteId && idsSet.has(o.clienteId);
+          const porTel = telO && telsSet.has(telO);
+          if (!porId && !porTel) return;
           const s = o.createdAt?._seconds || o.createdAt?.seconds;
           const f = s
             ? new Date(s * 1000 - 5 * 3600 * 1000).toISOString().slice(0, 10)
@@ -720,11 +749,16 @@ router.get('/mi-dia', async (req, res) => {
           const resumenItems = (o.items || []).slice(0, 3)
             .map(it => `${it.cantidad || 1}x ${it.nombre || it.descripcion || 'ítem'}`)
             .join(' · ');
-          const arr = porClienteOrd.get(o.clienteId) || [];
-          arr.push({ numeroOrden: o.numeroOrden || '', fecha: f, resumenItems });
-          porClienteOrd.set(o.clienteId, arr);
+          const reg = { id: d.id, numeroOrden: o.numeroOrden || '', fecha: f, resumenItems };
+          if (porId) porClienteOrd.set(o.clienteId, [...(porClienteOrd.get(o.clienteId) || []), reg]);
+          if (porTel) porTelOrd.set(telO, [...(porTelOrd.get(telO) || []), reg]);
         });
-        vencidos.forEach(v => { v.serviciosMes = porClienteOrd.get(v.clienteId) || []; });
+        vencidos.forEach(v => {
+          const unidas = new Map();
+          (porClienteOrd.get(v.clienteId) || []).forEach(r => unidas.set(r.id, r));
+          (porTelOrd.get(normalizarTelefono(v.telefono)) || []).forEach(r => unidas.set(r.id, r));
+          v.serviciosMes = [...unidas.values()].map(({ id, ...r }) => r);
+        });
 
         // ═══ ✅ TELEVENC-VISITA-001: cierre automático del compromiso ═══════
         // El cliente dijo "paso por la oficina". Si desde ese día hay una orden
@@ -737,12 +771,14 @@ router.get('/mi-dia', async (req, res) => {
           const c = v.compromiso;
           if (!c?.desde) return true;
 
-          const vinoDespues = (v.serviciosMes || []).some(o => o.fecha >= c.desde);
-          if (vinoDespues) {
-            // Cumplió: fuera de la cola. Los equipos que la orden no haya
-            // cubierto siguen vencidos en su módulo — esto solo evita la
-            // llamada de cobro a alguien que ya vino.
-            return false;
+          const vinoCon = (v.serviciosMes || []).filter(o => o.fecha >= c.desde);
+          if (vinoCon.length) {
+            // ✅ CIERRE-POR-EQUIPO-001: la orden ya cerró los equipos que trajo
+            // (cerrarCiclosAnteriores, por tipo y cantidad). Lo que sigue en la
+            // cola NO lo trajo: se muestra ya, marcado, para llamarlo por eso.
+            // Antes se ocultaba el cliente completo y esos equipos se perdían.
+            v.vinoParcial = { fecha: vinoCon[0].fecha, numeroOrden: vinoCon[0].numeroOrden || '' };
+            return true;
           }
           // Aún dentro del plazo → ya estaba fuera de la cola por proximaLlamada.
           // Si llegó aquí es porque el plazo venció sin orden.
