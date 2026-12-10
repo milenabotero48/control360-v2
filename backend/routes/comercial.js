@@ -107,6 +107,9 @@ const diasDesde = (desde, hasta) => {
 const DIAS_RESCATE_TELEMERCADEO = 5;
 // ✅ LUCY-RONDA-001: misma cifra que usa el servicio de Lucy
 const { DIAS_RESCATE_RONDA } = require('../services/llamadasIAService');
+// ✅ TELEVENC-NUEVAFECHA-001: mover el vencimiento al mes de la próxima recarga
+const reprogramarVenc = require('../services/vencimientosReprogramar');
+const cacheVencimientos = require('../services/vencimientosCache');
 
 const ultimoDiaHabilDelMes = (fechaStr) => {
   const [y, m] = fechaStr.split('-').map(Number);
@@ -884,8 +887,11 @@ router.get('/mi-dia', async (req, res) => {
 //      · no_contesto → intento++; al 3.º → telemercadeo.sinContacto (sale de cola,
 //                      pero el vencimiento sigue VENCIDO en su módulo)
 //      · no_interesa → gestionado:true + motivoNoInteresa (no molesta más este ciclo)
+//      · ya_recargo / nueva_fecha → ✅ TELEVENC-NUEVAFECHA-001: el vencimiento
+//                      pasa al mes `nuevoMes` (mismo registro, con historial)
 // Body: { resultado, notas?, proximaLlamada?: {fecha,hora?}, motivoDescarte?,
-//         vencimientoIds?: [] (si no vienen, aplica a todos los del cliente) }
+//         vencimientoIds?: [] (si no vienen, aplica a todos los del cliente),
+//         nuevoMes?: 'YYYY-MM' (ya_recargo / nueva_fecha) }
 // ═════════════════════════════════════════════════════════════════════════════
 router.post('/vencidos/:clienteId/llamada', async (req, res) => {
   try {
@@ -893,6 +899,8 @@ router.post('/vencidos/:clienteId/llamada', async (req, res) => {
     const uid = getUserId(req);
     const hoy = hoyColombia();
     const { resultado, notas, proximaLlamada, motivoDescarte, vencimientoIds } = req.body || {};
+    // ✅ TELEVENC-NUEVAFECHA-001: mes de la próxima recarga ('YYYY-MM')
+    let { nuevoMes } = req.body || {};
 
     // ✅ FIX TELEVENC-YAREC-001: nuevo resultado 'ya_recargo' — el cliente
     // ya hizo la recarga (con nosotros o con otro): equipos gestionados,
@@ -901,8 +909,21 @@ router.post('/vencidos/:clienteId/llamada', async (req, res) => {
     // que pasa por la oficina. NO es una venta cerrada ni un descarte: es un
     // COMPROMISO con fecha. Sale de la cola hasta el último día hábil del mes;
     // si para entonces no hay orden suya, vuelve marcado como incumplido.
-    if (!['acepta', 'reprogramar', 'no_contesto', 'no_interesa', 'ya_recargo', 'visita_oficina'].includes(resultado)) {
+    // ✅ TELEVENC-NUEVAFECHA-001: nuevo resultado 'nueva_fecha' — el cliente
+    // indica en qué mes le toca la próxima recarga. El vencimiento se MUEVE a
+    // ese mes (mismo registro, con historial) y sigue activo.
+    if (!['acepta', 'reprogramar', 'no_contesto', 'no_interesa', 'ya_recargo', 'visita_oficina', 'nueva_fecha'].includes(resultado)) {
       return res.status(400).json({ error: 'Resultado inválido' });
+    }
+    // ✅ TELEVENC-NUEVAFECHA-001: "Ya recargó" y "Nueva fecha" llevan mes.
+    // "Ya recargó" sin mes (pantalla vieja en caché del navegador) toma el
+    // mismo mes del año siguiente: así nunca vuelve a perderse el cliente.
+    if (resultado === 'ya_recargo' && !nuevoMes) {
+      nuevoMes = reprogramarVenc.sumarMesesYM(hoy.slice(0, 7), 12);
+    }
+    if (resultado === 'ya_recargo' || resultado === 'nueva_fecha') {
+      const errMes = reprogramarVenc.validarMesNuevo(nuevoMes, hoy.slice(0, 7));
+      if (errMes) return res.status(400).json({ error: errMes });
     }
     if (resultado === 'reprogramar' && !esFecha(proximaLlamada?.fecha)) {
       return res.status(400).json({ error: 'Reprogramar requiere fecha (YYYY-MM-DD)' });
@@ -933,8 +954,34 @@ router.post('/vencidos/:clienteId/llamada', async (req, res) => {
 
     const ts = admin.firestore.FieldValue.serverTimestamp();
     const batch = db.batch();
+    // ✅ TELEVENC-NUEVAFECHA-001: mes en que estaban antes de moverse (para el log)
+    const mesAnterior = objetivo.length
+      ? (objetivo.map(d => d.data().fechaVencimiento || '').sort()[0] || '').slice(0, 7) || null
+      : null;
 
     objetivo.forEach(d => {
+      // ✅ TELEVENC-NUEVAFECHA-001: "Ya recargó" y "Nueva fecha" mueven el
+      // vencimiento al mes de la próxima recarga. Antes "Ya recargó" lo cerraba
+      // como RENOVADO y el cliente desaparecía del radar para siempre.
+      if (resultado === 'ya_recargo' || resultado === 'nueva_fecha') {
+        const v = d.data();
+        const upd = reprogramarVenc.armarUpdateReprogramacion(v, {
+          nuevoMes,
+          motivo: resultado,
+          origen: 'telemercadeo',
+          uid,
+          nombre: req.user?.nombre || req.user?.email || null,
+          hoy,
+          notas,
+          FieldValue: admin.firestore.FieldValue,
+          ts,
+        });
+        upd.telemercadeo.totalLlamadas = ((v.telemercadeo || {}).totalLlamadas || 0) + 1;
+        upd.telemercadeo.ultimaLlamada = hoy;
+        batch.update(d.ref, upd);
+        return;
+      }
+
       const prev = d.data().telemercadeo || {};
       const seguimiento = {
         totalLlamadas: (prev.totalLlamadas || 0) + 1,
@@ -1002,21 +1049,19 @@ router.post('/vencidos/:clienteId/llamada', async (req, res) => {
           notas: notas || null,
         };
         update.estadoCiclo = 'EN_TELEMERCADEO';
-      } else if (resultado === 'ya_recargo') {
-        // ✅ FIX TELEVENC-YAREC-001: al día — sale de la cola sin ser venta
-        update.gestionado = true;
-        update.estadoCiclo = 'RENOVADO';
-        update.canalGestion = 'telemercadeo';
-        update.yaRecargo = true;
-        update.gestionadoPor = uid;
-        update.gestionadoPorNombre = req.user?.nombre || req.user?.email || null;
-        update.fechaGestion = hoy;
       }
+      // ✅ TELEVENC-NUEVAFECHA-001: 'ya_recargo' ya no cierra el ciclo; se
+      // resuelve arriba moviendo la fecha (ver vencimientosReprogramar.js).
 
       batch.update(d.ref, update);
     });
 
-    if (objetivo.length) await batch.commit();
+    if (objetivo.length) {
+      await batch.commit();
+      // ✅ TELEVENC-NUEVAFECHA-001: el módulo Vencimientos lee de caché; sin
+      // esto el cambio de mes tardaba hasta 5 min en verse.
+      cacheVencimientos.invalidar(adminId);
+    }
 
     // ✅ FIX TELEVENC-NOINT-001: recordar en el CLIENTE que no está
     // interesado (6 meses). Sin esto, cualquier vencimiento nuevo del
@@ -1045,6 +1090,10 @@ router.post('/vencidos/:clienteId/llamada', async (req, res) => {
       resultado,
       notas: notas || null,
       motivoDescarte: resultado === 'no_interesa' ? motivoDescarte : null,
+      // ✅ TELEVENC-NUEVAFECHA-001: queda en el historial de gestión
+      mesAnterior: (resultado === 'ya_recargo' || resultado === 'nueva_fecha') ? mesAnterior : null,
+      nuevoMes: (resultado === 'ya_recargo' || resultado === 'nueva_fecha') ? nuevoMes : null,
+      proximaLlamada: resultado === 'reprogramar' ? (proximaLlamada?.fecha || null) : null,
       fecha: hoy,
       createdAt: ts,
     });
@@ -1053,12 +1102,13 @@ router.post('/vencidos/:clienteId/llamada', async (req, res) => {
       accion: 'llamada_vencido',
       descripcion: `Llamada de retención a "${cliente.nombre || ''}": ${resultado} (${objetivo.length} equipos)`,
       usuarioId: uid, usuarioNombre: req.user?.nombre || req.user?.email,
-      datos: { clienteId: req.params.clienteId, resultado, equipos: objetivo.length },
+      datos: { clienteId: req.params.clienteId, resultado, equipos: objetivo.length, mesAnterior, nuevoMes: nuevoMes || null },
     });
 
     return res.json({
       ok: true,
       actualizados: objetivo.length,
+      nuevoMes: (resultado === 'ya_recargo' || resultado === 'nueva_fecha') ? nuevoMes : null, // TELEVENC-NUEVAFECHA-001
       // Datos listos para "Crear orden ahora" (prefill de NuevaOrden)
       cliente: {
         id: req.params.clienteId,

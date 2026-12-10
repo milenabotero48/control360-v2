@@ -750,13 +750,33 @@ function Seccion({ titulo, sub, lista = [], conHora, onLlamar, clientesRecargado
 // El modal de llamada sigue siendo el camino completo (notas, equipos, fecha),
 // pero para los tres casos más frecuentes obligar a abrirlo es fricción pura:
 // el asesor ya SABE que el cliente vino, o que no vuelve. Un clic y listo.
+// ✅ TELEVENC-NUEVAFECHA-001: meses para "próxima recarga" (hora Colombia)
+const MESES_ES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+const mesActualCO = () => new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 7);
+const sumarMesesYM = (ym, n) => {
+  const [y, m] = ym.split('-').map(Number);
+  const t = y * 12 + (m - 1) + n;
+  return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, '0')}`;
+};
+const nombreMesYM = (ym) => {
+  if (!/^\d{4}-\d{2}$/.test(ym || '')) return ym || '';
+  const [y, m] = ym.split('-').map(Number);
+  return `${MESES_ES[m - 1]} ${y}`;
+};
+// Del mes siguiente al actual hasta 24 meses adelante (mismo tope del servidor)
+const opcionesProximaRecarga = () => {
+  const base = mesActualCO();
+  return Array.from({ length: 24 }, (_, i) => sumarMesesYM(base, i + 1));
+};
+
 function AccionesRapidasVencido({ vencido, onHecho }) {
   const [ocupado, setOcupado] = useState(null);
   const [error, setError] = useState(null);
 
   const ejecutar = async (accion) => {
     const cfg = {
-      ya_vino:   { resultado: 'ya_recargo', confirm: `¿Marcar que ${vencido.nombre} ya recargó? Sale de la lista y no lo llamarán más este ciclo.` },
+      // ✅ TELEVENC-NUEVAFECHA-001: ya no se pierde el cliente — pasa al mismo mes del año siguiente
+      ya_vino:   { resultado: 'ya_recargo', confirm: `¿Marcar que ${vencido.nombre} ya recargó este mes? Su próximo vencimiento queda en ${nombreMesYM(sumarMesesYM(mesActualCO(), 12))}. Si recargó en otro mes, usa "Registrar llamada" para elegirlo.` },
       no_vuelve: { resultado: 'no_interesa', confirm: `¿Marcar que ${vencido.nombre} ya no es cliente? Deja de aparecer en campañas.`, motivo: 'Marcado desde telemercadeo' },
       despues:   { resultado: 'reprogramar', confirm: null },
     }[accion];
@@ -777,6 +797,7 @@ function AccionesRapidasVencido({ vencido, onHecho }) {
         notas: accion === 'ya_vino' ? 'Ya recargó (marcado desde la tarjeta)' : null,
         motivoDescarte: cfg.motivo,
         proximaLlamada,
+        nuevoMes: accion === 'ya_vino' ? sumarMesesYM(mesActualCO(), 12) : undefined, // TELEVENC-NUEVAFECHA-001
         vencimientoIds: (accion === 'despues') ? undefined : vencido.equipos.map(e => e.id),
       };
       const res = await fetch(`${API}/comercial/vencidos/${vencido.clienteId}/llamada`, {
@@ -1133,6 +1154,8 @@ function ModalLlamadaVencido({ vencido, onCerrar, onCrearOrden }) {
   const [fecha, setFecha] = useState('');
   const [hora, setHora] = useState('');
   const [motivo, setMotivo] = useState('');
+  // ✅ TELEVENC-NUEVAFECHA-001: mes de la próxima recarga ('YYYY-MM')
+  const [nuevoMes, setNuevoMes] = useState('');
   // Equipos seleccionados (todos marcados por defecto)
   const [seleccion, setSeleccion] = useState(() => new Set(vencido.equipos.map(e => e.id)));
   const [guardando, setGuardando] = useState(false);
@@ -1149,7 +1172,17 @@ function ModalLlamadaVencido({ vencido, onCerrar, onCrearOrden }) {
     // ✅ TELEVENC-VISITA-001: compromiso con fecha. Sale de la cola hasta fin
     // de mes; si no hay orden suya para entonces, vuelve marcado.
     { value: 'visita_oficina', label: '🏢 Pasa por la oficina', bg: '#ede9fe', color: '#6d28d9' },
+    // ✅ TELEVENC-NUEVAFECHA-001: el cliente dice en qué mes le toca recargar
+    { value: 'nueva_fecha', label: '📆 Nueva fecha de recarga', bg: '#ecfeff', color: '#0e7490' },
   ];
+  // ✅ TELEVENC-NUEVAFECHA-001: resultados que mueven el vencimiento de mes
+  const MUEVE_MES = resultado === 'ya_recargo' || resultado === 'nueva_fecha';
+  const elegirResultado = (valor) => {
+    setResultado(valor);
+    // "Ya recargó" sugiere el mismo mes del año siguiente; "Nueva fecha" obliga a elegir.
+    if (valor === 'ya_recargo') setNuevoMes(sumarMesesYM(mesActualCO(), 12));
+    else if (valor === 'nueva_fecha') setNuevoMes('');
+  };
 
   const toggleEquipo = (id) => {
     setSeleccion(s => {
@@ -1164,7 +1197,8 @@ function ModalLlamadaVencido({ vencido, onCerrar, onCrearOrden }) {
     if (!resultado) return setError('Selecciona el resultado de la llamada');
     if (resultado === 'reprogramar' && !fecha) return setError('Indica la fecha de la próxima llamada');
     if (resultado === 'no_interesa' && !motivo) return setError('Indica el motivo');
-    if ((resultado === 'acepta' || resultado === 'no_interesa' || resultado === 'ya_recargo') && !seleccion.size) {
+    if (MUEVE_MES && !nuevoMes) return setError('Selecciona el mes de la próxima recarga');
+    if ((resultado === 'acepta' || resultado === 'no_interesa' || MUEVE_MES) && !seleccion.size) {
       return setError('Selecciona al menos un equipo');
     }
 
@@ -1177,7 +1211,8 @@ function ModalLlamadaVencido({ vencido, onCerrar, onCrearOrden }) {
         motivoDescarte: resultado === 'no_interesa' ? motivo : undefined,
         // Con acepta / no_interesa aplica a los equipos marcados;
         // con reprogramar / no_contesto el seguimiento cubre todos.
-        vencimientoIds: (resultado === 'acepta' || resultado === 'no_interesa' || resultado === 'ya_recargo') ? [...seleccion] : undefined,
+        vencimientoIds: (resultado === 'acepta' || resultado === 'no_interesa' || MUEVE_MES) ? [...seleccion] : undefined,
+        nuevoMes: MUEVE_MES ? nuevoMes : undefined, // TELEVENC-NUEVAFECHA-001
       };
       const res = await fetch(`${API}/comercial/vencidos/${vencido.clienteId}/llamada`, {
         method: 'POST', headers: authHeaders(), body: JSON.stringify(body),
@@ -1192,7 +1227,7 @@ function ModalLlamadaVencido({ vencido, onCerrar, onCrearOrden }) {
         return; // muestra botones — no se cierra solo
       }
       setExito(
-        resultado === 'ya_recargo' ? '♻️ Listo — equipos marcados como ya recargados (al día)'
+        MUEVE_MES ? `📆 Listo — ${json.actualizados} equipo(s) pasan a vencimientos de ${nombreMesYM(json.nuevoMes || nuevoMes)}. Sale de la cola hasta ese mes.`
         // ✅ TELEVENC-VISITA-001
         : resultado === 'visita_oficina' ? '🏢 Compromiso registrado — sale de la cola. Si no viene antes de fin de mes, vuelve a aparecer.'
         : '✓ Llamada registrada');
@@ -1260,13 +1295,32 @@ function ModalLlamadaVencido({ vencido, onCerrar, onCrearOrden }) {
             <div style={{ fontSize: 12, fontWeight: 700, color: '#374151', marginBottom: 6 }}>¿Cómo terminó la llamada?</div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
               {RESULTADOS.map(r => (
-                <button key={r.value} onClick={() => setResultado(r.value)} style={{
+                <button key={r.value} onClick={() => elegirResultado(r.value)} style={{
                   border: resultado === r.value ? `2px solid ${r.color}` : '2px solid transparent',
                   background: r.bg, color: r.color, borderRadius: 10, padding: '12px 8px',
                   fontWeight: 800, fontSize: 12.5, cursor: 'pointer',
                 }}>{r.label}</button>
               ))}
             </div>
+
+            {/* ✅ TELEVENC-NUEVAFECHA-001: mes de la próxima recarga */}
+            {MUEVE_MES && (
+              <div style={{ background: '#ecfeff', borderRadius: 10, padding: '10px 12px', marginBottom: 12 }}>
+                <div style={{ fontSize: 11.5, fontWeight: 800, color: '#0e7490', marginBottom: 6 }}>
+                  📆 {resultado === 'ya_recargo' ? '¿Cuándo le toca la próxima recarga?' : '¿En qué mes le toca recargar?'} *
+                </div>
+                <select value={nuevoMes} onChange={e => setNuevoMes(e.target.value)} style={inputStyle}>
+                  <option value="">— Selecciona el mes —</option>
+                  {opcionesProximaRecarga().map(m => <option key={m} value={m}>{nombreMesYM(m)}</option>)}
+                </select>
+                <div style={{ fontSize: 10.5, color: '#155e75', marginTop: 6 }}>
+                  {resultado === 'ya_recargo'
+                    ? 'Si recargó este mes, deja el mismo mes del año siguiente. Si recargó en otro mes, elige ese mes del año siguiente.'
+                    : 'Los equipos marcados pasan a vencimientos de ese mes y el cliente sigue activo.'}
+                  {' '}Todo queda en el historial de gestión del cliente.
+                </div>
+              </div>
+            )}
 
             {resultado === 'reprogramar' && (
               <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>

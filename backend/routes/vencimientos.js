@@ -1450,6 +1450,329 @@ router.delete('/:id', async (req, res) => {
 });
 
 // ═════════════════════════════════════════════════════════════════════════════
+// ✅ TELEVENC-HISTORIAL-001: GET /api/vencimientos/historial/:clienteId
+// ─────────────────────────────────────────────────────────────────────────────
+// PARA QUÉ (Milena): cuando un cliente llega a la oficina y dice "no me
+// avisaron", se abre su historial y se ve cada gestión: Lucy, asesores,
+// WhatsApp, cambios de fecha y lo que dijo el cliente.
+//
+// No guarda nada nuevo: arma la línea de tiempo con lo que ya existe
+// (comercial_llamadas, llamadas_ia, comercial_whatsapp y el propio
+// vencimiento). Solo lee al abrir el historial de UN cliente; las consultas
+// son de igualdad (adminId + clienteId) y no requieren índice compuesto.
+// ═════════════════════════════════════════════════════════════════════════════
+const ETIQUETA_ASESOR = {
+  acepta:         'Aceptó el servicio',
+  reprogramar:    'Pidió que lo llamaran luego',
+  no_contesto:    'No contestó',
+  no_interesa:    'No le interesa / no volver a llamar',
+  ya_recargo:     'Ya recargó',
+  visita_oficina: 'Dijo que pasa por la oficina',
+  nueva_fecha:    'Indicó otra fecha de recarga',
+  convertido:     'Se convirtió en cliente',
+  numero_errado:  'Número equivocado',
+};
+const ETIQUETA_LUCY = {
+  cerrada:          'Aceptó el servicio',
+  reagendada:       'Pidió que lo llamaran luego',
+  inactivo_cliente: 'Ya no es cliente / inactivo',
+  escalado_asesor:  'Pidió hablar con un asesor',
+  no_interesado:    'No le interesa',
+  sin_respuesta:    'No contestó',
+};
+const tsMs = (t) => {
+  if (!t) return 0;
+  if (typeof t.toMillis === 'function') return t.toMillis();
+  if (typeof t._seconds === 'number') return t._seconds * 1000;
+  const n = Date.parse(t);
+  return Number.isFinite(n) ? n : 0;
+};
+const fechaCOdeMs = (ms) => (ms ? new Date(ms - 5 * 3600 * 1000).toISOString().slice(0, 10) : null);
+const horaCOdeMs  = (ms) => (ms ? new Date(ms - 5 * 3600 * 1000).toISOString().slice(11, 16) : null);
+
+router.get('/historial/:clienteId', async (req, res) => {
+  try {
+    const adminId = getAdminId(req);
+    const clienteId = String(req.params.clienteId || '');
+
+    // Aislamiento multi-tenant: el clienteId viene del navegador.
+    const cliDoc = await db.collection('clients').doc(clienteId).get();
+    if (!cliDoc.exists || cliDoc.data().adminId !== adminId) {
+      return res.status(403).json({ error: 'El cliente no pertenece a tu cuenta' });
+    }
+    const cliente = cliDoc.data();
+
+    const [llamSnap, lucySnap, waSnap, filas] = await Promise.all([
+      db.collection('comercial_llamadas')
+        .where('adminId', '==', adminId).where('clienteId', '==', clienteId).get()
+        .catch(e => { console.warn('[TELEVENC-HISTORIAL-001] comercial_llamadas:', e.message); return { docs: [] }; }),
+      db.collection('llamadas_ia')
+        .where('adminId', '==', adminId).where('clienteId', '==', clienteId)
+        .select('createdAt', 'resultado', 'estado', 'esPrueba', 'intento', 'mesVencimiento', 'resumenIA', 'duracionSegundos', 'ronda')
+        .get()
+        .catch(e => { console.warn('[TELEVENC-HISTORIAL-001] llamadas_ia:', e.message); return { docs: [] }; }),
+      db.collection('comercial_whatsapp')
+        .where('adminId', '==', adminId).where('clienteId', '==', clienteId).get()
+        .catch(e => { console.warn('[TELEVENC-HISTORIAL-001] comercial_whatsapp:', e.message); return { docs: [] }; }),
+      cargarTodos(adminId), // caché: sin lecturas extra si ya está armada
+    ]);
+
+    const eventos = [];
+
+    // 1. Asesores de telemercadeo
+    llamSnap.docs.forEach(d => {
+      const l = d.data();
+      const ms = tsMs(l.createdAt);
+      let detalle = null;
+      if (l.nuevoMes) detalle = `Nueva fecha de recarga: ${l.nuevoMes}${l.mesAnterior ? ` (antes ${l.mesAnterior})` : ''}`;
+      else if (l.proximaLlamada) detalle = `Volver a llamar el ${l.proximaLlamada}`;
+      else if (l.motivoDescarte) detalle = `Motivo: ${l.motivoDescarte}`;
+      eventos.push({
+        id: `as-${d.id}`,
+        canal: 'asesor',
+        fecha: l.fecha || fechaCOdeMs(ms),
+        hora: horaCOdeMs(ms),
+        ms: ms || tsMs(`${l.fecha}T12:00:00-05:00`),
+        quien: l.vendedoraNombre || 'Asesor',
+        resultado: l.resultado,
+        texto: ETIQUETA_ASESOR[l.resultado] || l.resultado,
+        detalle,
+        notas: l.notas || null,
+      });
+    });
+
+    // 2. Lucy (cada intento es una llamada). Las pruebas no cuentan.
+    const ahora = Date.now();
+    lucySnap.docs.forEach(d => {
+      const l = d.data();
+      if (l.esPrueba === true) return;
+      const ms = tsMs(l.createdAt);
+      let resultado = l.resultado;
+      let texto;
+      if (l.estado === 'fallida') { resultado = 'fallida'; texto = 'No se pudo marcar'; }
+      else if (!resultado) {
+        // Mismo criterio que LUCY-CONSUMO-002: más de 30 min sin reporte = no contestó
+        if (ms && ahora - ms > 30 * 60 * 1000) { resultado = 'sin_respuesta'; texto = 'No contestó (sin reporte del proveedor)'; }
+        else { resultado = 'en_curso'; texto = 'Llamada en curso'; }
+      } else texto = ETIQUETA_LUCY[resultado] || resultado;
+      eventos.push({
+        id: `lu-${d.id}`,
+        canal: 'lucy',
+        fecha: fechaCOdeMs(ms),
+        hora: horaCOdeMs(ms),
+        ms,
+        quien: 'Lucy',
+        resultado,
+        texto,
+        detalle: `Intento ${l.intento || 1}${l.ronda ? ` · ronda ${l.ronda + 1}` : ''}${l.mesVencimiento ? ` · vencimiento ${String(l.mesVencimiento).slice(0, 7)}` : ''}`,
+        notas: l.resumenIA || null,
+      });
+    });
+
+    // 3. WhatsApp manual desde telemercadeo
+    waSnap.docs.forEach(d => {
+      const w = d.data();
+      const ms = tsMs(w.createdAt);
+      eventos.push({
+        id: `wa-${d.id}`,
+        canal: 'whatsapp',
+        fecha: w.fecha || fechaCOdeMs(ms),
+        hora: horaCOdeMs(ms),
+        ms,
+        quien: w.vendedoraNombre || 'Asesor',
+        resultado: 'whatsapp',
+        texto: 'WhatsApp de recordatorio enviado',
+        detalle: null,
+        notas: w.mensaje || null,
+      });
+    });
+
+    // 4. Lo que vive en los vencimientos del cliente: servicios que los
+    // originaron y cambios de fecha que NO salieron de una llamada (los de
+    // telemercadeo ya están arriba, en comercial_llamadas).
+    const delCliente = (filas || []).filter(v => v.clienteId === clienteId);
+    const ordenesVistas = new Set();
+    delCliente.forEach(v => {
+      if (v.ordenId && !ordenesVistas.has(v.ordenId)) {
+        ordenesVistas.add(v.ordenId);
+        const f = v.fechaUltimaRecarga || (v.mesServicio ? `${v.mesServicio}-01` : null);
+        eventos.push({
+          id: `or-${v.ordenId}`,
+          canal: 'sistema',
+          fecha: f,
+          hora: null,
+          ms: f ? tsMs(`${f}T12:00:00-05:00`) : 0,
+          quien: 'Sistema',
+          resultado: 'servicio',
+          texto: `Servicio facturado${v.numeroOrden ? ` · orden ${v.numeroOrden}` : ''}`,
+          detalle: v.mesServicio ? `Servicio de ${v.mesServicio}` : null,
+          notas: null,
+        });
+      }
+      (Array.isArray(v.reprogramaciones) ? v.reprogramaciones : []).forEach((r, i) => {
+        if (r.origen === 'telemercadeo') return;
+        eventos.push({
+          id: `rp-${v.id}-${i}`,
+          canal: 'sistema',
+          fecha: r.fecha,
+          hora: null,
+          ms: tsMs(`${r.fecha}T12:00:00-05:00`),
+          quien: r.porNombre || 'Sistema',
+          resultado: r.motivo,
+          texto: r.motivoTexto || 'Cambio de fecha',
+          detalle: `${v.descripcionEquipo || 'Equipo'}: ${r.de || 's/f'} → ${r.a}${r.fechaReferencia ? ` (marcado el ${r.fechaReferencia}${r.marcadoPor ? ` por ${r.marcadoPor}` : ''})` : ''}`,
+          notas: r.notas || null,
+        });
+      });
+    });
+
+    // Un cambio de fecha mueve varios equipos a la vez: se deja uno por día y mes.
+    const vistos = new Set();
+    const unicos = eventos.filter(e => {
+      if (!e.id.startsWith('rp-')) return true;
+      const k = `${e.fecha}|${e.resultado}|${e.detalle && e.detalle.split(': ')[1]}`;
+      if (vistos.has(k)) return false;
+      vistos.add(k);
+      return true;
+    });
+
+    unicos.sort((a, b) => (b.ms || 0) - (a.ms || 0));
+
+    const equipos = delCliente
+      .map(v => ({
+        id: v.id,
+        descripcionEquipo: v.descripcionEquipo || 'Equipo',
+        cantidad: Number(v.cantidad) || 1,
+        sucursal: v.sucursal || null,
+        fechaVencimiento: v.fechaVencimiento || null,
+        fechaVencimientoOriginal: v.fechaVencimientoOriginal || null,
+        estado: v.estado,
+      }))
+      .sort((a, b) => String(b.fechaVencimiento || '').localeCompare(String(a.fechaVencimiento || '')));
+
+    return res.json({
+      cliente: {
+        id: clienteId,
+        nombre: cliente.nombre || cliente.empresa || 'Sin nombre',
+        telefono: cliente.celular || cliente.telefono || '',
+        noInteresa: cliente.telemercadeoNoInteresa || null,
+      },
+      equipos,
+      eventos: unicos.slice(0, 400),
+      totalEventos: unicos.length,
+    });
+  } catch (err) {
+    console.error('GET /vencimientos/historial:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ✅ TELEVENC-RECUPERA-001: POST /api/vencimientos/recuperar-ya-recargo
+// ─────────────────────────────────────────────────────────────────────────────
+// Hasta TELEVENC-NUEVAFECHA-001, "Ya recargó" cerraba el vencimiento como
+// RENOVADO y el cliente no volvía a aparecer nunca. Regla de Milena: si se
+// marcó en el mes X es porque recargó ese mes → su próximo vencimiento es el
+// mes X del año siguiente. Se aplica a todos, sin revisión uno a uno.
+//
+// Body: { aplicar?: boolean }  sin aplicar = vista previa (no escribe nada)
+// Solo admin. Idempotente: un registro recuperado ya no cumple el filtro
+// (queda gestionado=false y con `recuperadoYaRecargo`).
+// No se recupera si el cliente ya tiene un vencimiento ACTIVO del mismo
+// equipo y sede (por ejemplo, porque después recargó con nosotros): sería
+// duplicarlo.
+// ═════════════════════════════════════════════════════════════════════════════
+router.post('/recuperar-ya-recargo', async (req, res) => {
+  try {
+    const adminId = getAdminId(req);
+    if (req.user?.role !== 'admin' && !req.user?.superAdmin) {
+      return res.status(403).json({ error: 'Solo el administrador puede recuperar vencimientos' });
+    }
+    const aplicar = req.body?.aplicar === true;
+    const reprog = require('../services/vencimientosReprogramar');
+
+    // Se usa la base completa ya cargada (caché): cero consultas extra.
+    // Al aplicar se decide sobre datos frescos; la vista previa usa la caché.
+    if (aplicar) invalidarCache(adminId);
+    const filas = await cargarTodos(adminId);
+
+    const claveEq = (v) => [
+      v.clienteId || normTelCiclo(v.telefono) || v.telefono || '',
+      String(v.descripcionEquipo || '').trim().toLowerCase(),
+      String(v.sucursal || '').trim().toLowerCase(),
+    ].join('|');
+
+    const activos = new Set();
+    filas.forEach(v => { if (v.gestionado !== true) activos.add(claveEq(v)); });
+
+    const candidatos = filas.filter(v =>
+      v.yaRecargo === true && v.gestionado === true && v.estadoCiclo === 'RENOVADO' && !v.recuperadoYaRecargo
+    );
+
+    const resumen = { candidatos: candidatos.length, aRecuperar: 0, sinFecha: 0, yaTieneActivo: 0, porMes: {} };
+    const plan = [];
+    const tomadas = new Set(); // dos registros iguales del mismo cliente → uno solo
+
+    candidatos.forEach(v => {
+      const fRef = (v.fechaGestion && String(v.fechaGestion).slice(0, 10))
+        || (v.telemercadeo && v.telemercadeo.ultimaLlamada)
+        || null;
+      if (!fRef || !/^\d{4}-\d{2}-\d{2}$/.test(fRef)) { resumen.sinFecha++; return; }
+      const k = claveEq(v);
+      if (activos.has(k) || tomadas.has(k)) { resumen.yaTieneActivo++; return; }
+      tomadas.add(k);
+      const nuevoMes = reprog.sumarMesesYM(fRef.slice(0, 7), 12);
+      resumen.aRecuperar++;
+      resumen.porMes[nuevoMes] = (resumen.porMes[nuevoMes] || 0) + 1;
+      plan.push({ id: v.id, v, fRef, nuevoMes });
+    });
+
+    if (!aplicar) return res.json({ ok: true, aplicado: false, ...resumen });
+
+    const hoy = hoyColombia();
+    const ts = admin.firestore.FieldValue.serverTimestamp();
+    const nombre = req.user?.nombre || req.user?.email || null;
+    let escritos = 0;
+    for (let i = 0; i < plan.length; i += 400) {
+      const batch = db.batch();
+      plan.slice(i, i + 400).forEach(({ id, v, fRef, nuevoMes }) => {
+        // `v` viene enriquecido con datos del cliente: solo se usan campos propios.
+        const upd = reprog.armarUpdateReprogramacion(v, {
+          nuevoMes,
+          motivo: 'recuperacion_ya_recargo',
+          origen: 'recuperacion',
+          uid: req.user?.uid || req.user?.id || null,
+          nombre,
+          hoy,
+          notas: null,
+          fechaReferencia: fRef,
+          marcadoPor: v.gestionadoPorNombre || null,
+          FieldValue: admin.firestore.FieldValue,
+          ts,
+        });
+        upd.recuperadoYaRecargo = { fecha: hoy, fechaYaRecargo: fRef, por: nombre };
+        batch.update(db.collection('vencimientos').doc(id), upd);
+      });
+      await batch.commit();
+      escritos += Math.min(400, plan.length - i);
+    }
+
+    invalidarCache(adminId);
+    await auditar({
+      accion: 'recuperar_ya_recargo',
+      descripcion: `Recuperación "Ya recargó": ${escritos} vencimiento(s) pasados al mismo mes del año siguiente`,
+      usuarioId: req.user?.uid || req.user?.id, usuarioNombre: nombre,
+      datos: { ...resumen, ids: plan.map(p => p.id).slice(0, 2000) },
+    });
+    console.log(`[TELEVENC-RECUPERA-001] ${adminId}: ${escritos} recuperados`);
+    return res.json({ ok: true, aplicado: true, recuperados: escritos, ...resumen });
+  } catch (err) {
+    console.error('POST /vencimientos/recuperar-ya-recargo:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
 // GET /api/vencimientos/importaciones — Últimas N importaciones (default 5)
 // ─────────────────────────────────────────────────────────────────────────────
 // ✅ VENC-IMPORT-LOTE-001. Responde la pregunta que hoy nadie puede responder

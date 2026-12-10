@@ -13,6 +13,7 @@ import ModuloAnny from './components/anny/ModuloAnny';
 import PanelVencimientos from './PanelVencimientos';
 import HistorialImportaciones from './HistorialImportaciones';
 import ModalPin from './ModalPin';
+import HistorialGestionCliente from './HistorialGestionCliente'; // ✅ TELEVENC-HISTORIAL-001
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 
@@ -40,6 +41,12 @@ const ESTADOS = {
   VIGENTE:    { label: 'Vigente',    bg: '#dcfce7', color: '#15803d' },
   GESTIONADO: { label: 'Gestionado', bg: '#e0f2fe', color: '#0369a1' },
   SIN_FECHA:  { label: 'Sin fecha',  bg: '#f3f4f6', color: '#6b7280' },
+  // ✅ TELEVENC-HISTORIAL-001: estados de ciclo que el backend ya devolvía y
+  // esta pantalla pintaba como "Vigente" (un INACTIVO se veía activo).
+  RENOVADO:        { label: 'Renovado',        bg: '#dcfce7', color: '#166534' },
+  PERDIDO:         { label: 'Sin contacto',    bg: '#f3f4f6', color: '#475569' },
+  INACTIVO:        { label: 'Inactivo',        bg: '#fee2e2', color: '#7f1d1d' },
+  EN_TELEMERCADEO: { label: 'En telemercadeo', bg: '#ede9fe', color: '#6d28d9' },
 };
 
 const MESES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio',
@@ -118,6 +125,10 @@ export default function GestionVencimientos({ user, onNavegar }) {
   const [edicion, setEdicion] = useState(null);
   const [pinEdicion, setPinEdicion] = useState(null);
   const [msgEdicion, setMsgEdicion] = useState(null);
+  // ✅ TELEVENC-HISTORIAL-001: cliente cuyo historial de gestión está abierto
+  const [historialCli, setHistorialCli] = useState(null); // { clienteId, nombre }
+  // ✅ TELEVENC-RECUPERA-001: recuperación de los "Ya recargó" cerrados
+  const [recupEstado, setRecupEstado] = useState(null);
 
   // Trae el acordeón (agregado en backend sobre el 100% de la base) + tarjetas.
   // Los filtros de estado y búsqueda viajan al servidor: si se aplicaran acá
@@ -506,6 +517,39 @@ export default function GestionVencimientos({ user, onNavegar }) {
     }
   };
 
+  // ✅ TELEVENC-RECUPERA-001: los "Ya recargó" que quedaron cerrados sin
+  // próximo vencimiento pasan al mismo mes del año siguiente. Regla de
+  // Milena: se confía en el mes en que se marcó; no hay revisión uno a uno.
+  const revisarRecuperacion = async () => {
+    setRecupEstado({ cargando: true });
+    try {
+      const r = await fetch(`${API}/vencimientos/recuperar-ya-recargo`, {
+        method: 'POST', headers: authHeaders(), body: JSON.stringify({ aplicar: false }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'No se pudo revisar');
+      setRecupEstado({ cargando: false, resultado: d });
+    } catch (e) {
+      setRecupEstado({ cargando: false, error: e.message });
+    }
+  };
+
+  const aplicarRecuperacion = async () => {
+    setRecupEstado(s => ({ ...s, cargando: true }));
+    try {
+      const r = await fetch(`${API}/vencimientos/recuperar-ya-recargo`, {
+        method: 'POST', headers: authHeaders(), body: JSON.stringify({ aplicar: true }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'No se pudo aplicar');
+      setRecupEstado({ cargando: false, aplicado: d.recuperados });
+      cargar();
+      setRefrescarPanel(n => n + 1);
+    } catch (e) {
+      setRecupEstado(s => ({ ...s, cargando: false, error: e.message }));
+    }
+  };
+
   const aplicarCiclos = async () => {
     setCicloEstado(s => ({ ...s, cargando: true }));
     try {
@@ -822,7 +866,73 @@ export default function GestionVencimientos({ user, onNavegar }) {
               style={{ padding:'8px 16px', border:'none', borderRadius:8, background:'#0369a1', color:'#fff', fontWeight:700, fontSize:13, cursor:'pointer' }}>
               🔄 Cerrar ciclos atendidos
             </button>
+
+            {/* ✅ TELEVENC-RECUPERA-001 — solo admin */}
+            {user?.role === 'admin' && (
+              <button
+                onClick={revisarRecuperacion}
+                title="Clientes marcados 'Ya recargó' que quedaron sin próximo vencimiento: pasan al mismo mes del año siguiente"
+                style={{ padding:'8px 16px', border:'none', borderRadius:8, background:'#0e7490', color:'#fff', fontWeight:700, fontSize:13, cursor:'pointer' }}>
+                ♻️ Recuperar "Ya recargó"
+              </button>
+            )}
           </div>
+
+          {/* ✅ TELEVENC-RECUPERA-001 — resumen antes de aplicar */}
+          {recupEstado && (
+            <div style={{ background:'#ecfeff', border:'1.5px solid #a5f3fc', borderRadius:12, padding:16, marginBottom:16 }}>
+              {recupEstado.cargando && <div style={{ color:'#0e7490', fontWeight:600, fontSize:13 }}>Revisando clientes marcados "Ya recargó"…</div>}
+              {recupEstado.error && <div style={{ color:'#b91c1c', fontWeight:600, fontSize:13 }}>❌ {recupEstado.error}</div>}
+
+              {recupEstado.aplicado !== undefined && !recupEstado.cargando && (
+                <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:10, flexWrap:'wrap' }}>
+                  <div style={{ color:'#15803d', fontWeight:700, fontSize:14 }}>
+                    ✓ Listo: {recupEstado.aplicado} vencimiento(s) recuperados. Ya aparecen en su mes y en el historial del cliente.
+                  </div>
+                  <button onClick={() => setRecupEstado(null)} style={{ padding:'7px 14px', border:'1px solid #cbd5e1', borderRadius:8, background:'#fff', color:'#475569', fontWeight:700, fontSize:12, cursor:'pointer' }}>Cerrar</button>
+                </div>
+              )}
+
+              {recupEstado.resultado && recupEstado.aplicado === undefined && !recupEstado.cargando && (() => {
+                const d = recupEstado.resultado;
+                const meses = Object.entries(d.porMes || {}).sort(([a], [b]) => a.localeCompare(b));
+                return (
+                  <>
+                    <div style={{ fontWeight:800, fontSize:14, color:'#164e63', marginBottom:4 }}>
+                      {d.aRecuperar} vencimiento(s) se pueden recuperar
+                    </div>
+                    <div style={{ fontSize:12, color:'#0e7490', marginBottom:10 }}>
+                      Estaban cerrados como "Ya recargó" y sin próximo vencimiento. Cada uno pasa al mismo mes del año
+                      siguiente a la fecha en que se marcó, y el cambio queda en su historial. Todavía no se ha modificado nada.
+                      {d.yaTieneActivo > 0 && <> {d.yaTieneActivo} no se tocan porque el cliente ya tiene un vencimiento activo de ese equipo.</>}
+                      {d.sinFecha > 0 && <> {d.sinFecha} no tienen fecha de marcado y se dejan como están.</>}
+                    </div>
+                    {meses.length > 0 && (
+                      <div style={{ display:'flex', flexWrap:'wrap', gap:6, marginBottom:12 }}>
+                        {meses.map(([m, n]) => (
+                          <span key={m} style={{ background:'#fff', border:'1px solid #a5f3fc', borderRadius:8, padding:'4px 9px', fontSize:11.5, color:'#155e75', fontWeight:700 }}>
+                            {formatMes(m)}: {n}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div style={{ display:'flex', gap:8 }}>
+                      <button onClick={() => setRecupEstado(null)}
+                        style={{ padding:'9px 16px', border:'1px solid #cbd5e1', borderRadius:8, background:'#fff', color:'#475569', fontWeight:700, fontSize:13, cursor:'pointer' }}>
+                        {d.aRecuperar > 0 ? 'Cancelar' : 'Cerrar'}
+                      </button>
+                      {d.aRecuperar > 0 && (
+                        <button onClick={aplicarRecuperacion}
+                          style={{ padding:'9px 18px', border:'none', borderRadius:8, background:'#0e7490', color:'#fff', fontWeight:700, fontSize:13, cursor:'pointer' }}>
+                          ♻️ Recuperar estos {d.aRecuperar}
+                        </button>
+                      )}
+                    </div>
+                  </>
+                );
+              })()}
+            </div>
+          )}
 
           {/* Panel de revisión — simulación antes de aplicar */}
           {cicloEstado && (
@@ -999,9 +1109,22 @@ export default function GestionVencimientos({ user, onNavegar }) {
                                 return (
                                   <div key={eq.id} style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:8, padding:8, background:'#f9fafb', borderRadius:6 }}>
                                     <span>{eq.cantidad > 1 ? `${eq.cantidad}× ` : ''}{eq.descripcionEquipo}{eq.sucursal ? ` · ${eq.sucursal}` : ''}</span>
+                                    {/* ✅ TELEVENC-NUEVAFECHA-001: fecha movida por gestión */}
+                                    {eq.ultimaReprogramacion?.de && eq.ultimaReprogramacion.de !== mesKey(eq.fechaVencimiento) && (
+                                      <span title={eq.ultimaReprogramacion.motivoTexto || ''} style={{ fontSize:10.5, color:'#0e7490', fontWeight:700, whiteSpace:'nowrap' }}>
+                                        📆 venía en {formatMes(eq.ultimaReprogramacion.de)}
+                                      </span>
+                                    )}
                                   </div>
                                 );
                               })}
+                              {/* ✅ TELEVENC-HISTORIAL-001 */}
+                              {c.clienteId && (
+                                <button onClick={e => { e.stopPropagation(); setHistorialCli({ clienteId: c.clienteId, nombre: c.nombre }); }}
+                                  style={{ border:'1px solid #ddd6fe', background:'#fff', color:'#6d28d9', borderRadius:7, padding:'5px 10px', fontSize:11.5, fontWeight:700, cursor:'pointer' }}>
+                                  🕑 Historial de gestión
+                                </button>
+                              )}
                             </div>
 
                             {!todosGestionados && (
@@ -1244,6 +1367,13 @@ export default function GestionVencimientos({ user, onNavegar }) {
                           Vence {eq.fechaVencimiento || 's/f'}
                           {eq.fechaUltimaRecarga ? ` · recargó ${eq.fechaUltimaRecarga}` : ''}
                         </div>
+                        {/* ✅ TELEVENC-NUEVAFECHA-001 */}
+                        {eq.ultimaReprogramacion?.de && eq.ultimaReprogramacion.de !== mesKey(eq.fechaVencimiento) && (
+                          <div style={{ fontSize:11, color:'#0e7490', fontWeight:600 }}>
+                            📆 Venía en {formatMes(eq.ultimaReprogramacion.de)} · {eq.ultimaReprogramacion.motivoTexto || 'cambio de fecha'}
+                            {eq.ultimaReprogramacion.porNombre ? ` (${eq.ultimaReprogramacion.porNombre}, ${eq.ultimaReprogramacion.fecha})` : ''}
+                          </div>
+                        )}
                       </div>
                       <div style={{ display:'flex', alignItems:'center', gap:6 }}>
                         <span style={{ background:est.bg, color:est.color, fontSize:10, fontWeight:700, padding:'2px 8px', borderRadius:8 }}>{est.label}</span>
@@ -1270,6 +1400,13 @@ export default function GestionVencimientos({ user, onNavegar }) {
                     <a href={`tel:+57${String(detalle.cli.telefono || '').replace(/^57/, '')}`} style={{ flex:1, textAlign:'center', background:'#7c3aed', color:'#fff', borderRadius:10, padding:'12px 0', fontWeight:700, fontSize:13, textDecoration:'none' }}>
                       📞 Llamar
                     </a>
+                  )}
+                  {/* ✅ TELEVENC-HISTORIAL-001 */}
+                  {detalle.cli.clienteId && (
+                    <button onClick={() => setHistorialCli({ clienteId: detalle.cli.clienteId, nombre: detalle.cli.nombre })}
+                      style={{ flex:1, border:'none', borderRadius:10, padding:'12px 0', background:'#ede9fe', color:'#6d28d9', fontWeight:700, fontSize:13, cursor:'pointer' }}>
+                      🕑 Historial
+                    </button>
                   )}
                   {!detalle.equipos.every(e => e.estado==='GESTIONADO') && (
                     <button onClick={e => marcarTodosGestionados(detalle.equipos, e)} style={{ flex:1, border:'none', borderRadius:10, padding:'12px 0', background:'#dcfce7', color:'#15803d', fontWeight:700, fontSize:13, cursor:'pointer' }}>
@@ -1400,6 +1537,15 @@ export default function GestionVencimientos({ user, onNavegar }) {
             </div>
           </div>
         </div>
+      )}
+
+      {/* ✅ TELEVENC-HISTORIAL-001 */}
+      {historialCli && (
+        <HistorialGestionCliente
+          clienteId={historialCli.clienteId}
+          nombre={historialCli.nombre}
+          onCerrar={() => setHistorialCli(null)}
+        />
       )}
 
       {pinEdicion && (
