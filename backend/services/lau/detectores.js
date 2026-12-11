@@ -168,7 +168,9 @@ async function COBRANZA_SIN_GESTION(ctx, cfg, todo) {
   const nombres = olvidados.slice(0, 5).map(c => `${c.clienteNombre} (${pesos(c.saldoExigible)}, ${c.diasVencido} días)`).join(', ');
   return [{
     tipo: 'COBRANZA_SIN_GESTION', nivel: 'amarillo', modulo: 'cxc', cantidad: olvidados.length, valor: total,
-    texto: `Cobranza: ${plural(olvidados.length, 'cliente en mora no ha', 'clientes en mora no han')} recibido llamada ni mensaje en ${cfg.umbral} días (${pesos(total)}). Empieza por: ${nombres}.`,
+    texto: olvidados.length === vencidos.length
+      ? `Cobranza: ninguno ${vencidos.length === 1 ? 'ha' : 'de ellos ha'} recibido llamada ni mensaje en ${cfg.umbral} días. Empieza por: ${nombres}.`
+      : `Cobranza: ${plural(olvidados.length, 'cliente en mora no ha', 'clientes en mora no han')} recibido llamada ni mensaje en ${cfg.umbral} días (${pesos(total)}). Empieza por: ${nombres}.`,
   }];
 }
 
@@ -210,9 +212,18 @@ async function ORDENES_SIN_FACTURAR(ctx, cfg) {
   const viejas = lista.filter(o => { const f = aFecha(o.createdAt); return f && f.getTime() < limite; });
   if (!viejas.length) return [];
   const total = viejas.reduce((s, o) => s + (Number(o.total) || 0), 0);
+  // ✅ LAU-001: "Por facturar" (estado 'facturado') es lo que muestra la tarjeta
+  // de Órdenes. Las demás ya avanzaron SIN número de factura: nadie las ve y
+  // son el hallazgo grave para el cierre.
+  const enPorFacturar = viejas.filter(o => o.estado === 'facturado').length;
+  const avanzaron = viejas.length - enPorFacturar;
+  const detalle = avanzaron > 0
+    ? `: ${enPorFacturar} en Por facturar y ${avanzaron} que ya ${avanzaron === 1 ? 'avanzó' : 'avanzaron'} de estado sin factura`
+    : '';
   return [{
-    tipo: 'ORDENES_SIN_FACTURAR', nivel: 'amarillo', modulo: 'ordenes', cantidad: viejas.length, valor: total,
-    texto: `${plural(viejas.length, 'orden lleva', 'órdenes llevan')} más de ${cfg.umbral} días esperando el número de factura DIAN (${pesos(total)}).`,
+    tipo: 'ORDENES_SIN_FACTURAR', nivel: avanzaron > 0 ? 'rojo' : 'amarillo', modulo: 'ordenes', cantidad: viejas.length, valor: total,
+    texto: `${plural(viejas.length, 'orden lleva', 'órdenes llevan')} más de ${cfg.umbral} días sin número de factura DIAN (${pesos(total)})${detalle}.`,
+    datos: { enPorFacturar, avanzaron, ordenes: viejas.slice(0, 30).map(o => ({ id: o.id, numeroOrden: o.numeroOrden, estado: o.estado, total: o.total })) },
   }];
 }
 
@@ -296,13 +307,13 @@ async function LLAMADAS_BAJO_META(ctx, cfg, _todo, modo = 'mediodia') {
 async function EQUIPOS_SIN_RECIBIR(ctx, cfg) {
   const abiertas = await ctx.ordenesAbiertas();
   if (!abiertas) return [];
+  // ✅ LAU-001: misma señal que la pantalla de Taller — el botón "Recibir
+  // equipos" aparece mientras la orden NO tiene `tallerRecepcion`.
   const enTaller = abiertas.filter(o => o.estado === 'en_taller' && o.tipoOrden !== 'produccion');
   if (!enTaller.length) return [];
-  const recibidas = await ctx.recepcionesDe(enTaller.map(o => o.id));
-  if (!recibidas) return [];
   const limite = Date.now() - cfg.umbral * HORA_MS;
   const pendientes = enTaller
-    .filter(o => !recibidas.has(o.id))
+    .filter(o => !o.tallerRecepcion)
     .map(o => ({ ...o, desde: entradaAEstado(o) }))
     .filter(o => o.desde && o.desde.getTime() < limite)
     .sort((a, b) => a.desde - b.desde);

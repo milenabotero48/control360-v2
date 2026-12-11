@@ -146,7 +146,8 @@ function crearContexto(adminId, opciones = {}) {
 
     ordenesAbiertas: () => una('ordenesAbiertas', async () => {
       const campos = ['estado', 'createdAt', 'updatedAt', 'creadoPor', 'mensajeroId', 'mensajeroNombre',
-        'fechaProgramada', 'numeroOrden', 'clienteNombre', 'fechaEnTaller', 'historialEstados', 'tipoOrden'];
+        'fechaProgramada', 'numeroOrden', 'clienteNombre', 'fechaEnTaller', 'historialEstados', 'tipoOrden',
+        'tallerRecepcion'];
       const snap = await leerConFallback(
         baseOrders.where('estado', 'in', ESTADOS_ABIERTOS).select(...campos),
         baseOrders.select(...campos),
@@ -161,27 +162,6 @@ function crearContexto(adminId, opciones = {}) {
         .get();
       return snap.docs.map(d => ({ id: d.id, ...d.data() }))
         .filter(o => o.estado !== 'anulada' && o.anulada !== true && !String(o.numeroFactura || '').trim());
-    }),
-
-    // Órdenes (de esta lista) a las que el taller ya les dio "Recibir equipos".
-    // Los ids vienen de ordenesAbiertas() del mismo suscriptor; el filtro por
-    // adminId se mantiene igual como segunda barrera.
-    recepcionesDe: (ordenIds) => una('recepciones', async () => {
-      const recibidas = new Set();
-      for (let i = 0; i < ordenIds.length; i += 30) {
-        const lote = ordenIds.slice(i, i + 30);
-        const base = db.collection('taller_recepciones').where('ordenId', 'in', lote);
-        const snap = await leerConFallback(
-          base.where('adminId', '==', adminId).select('ordenId', 'adminId'),
-          base.select('ordenId', 'adminId'),
-          'recepciones'
-        );
-        snap.docs.forEach(d => {
-          const r = d.data();
-          if (r.adminId === adminId) recibidas.add(r.ordenId);
-        });
-      }
-      return recibidas;
     }),
 
     cartera: () => una('cartera', () => carteraPorCliente(adminId)),

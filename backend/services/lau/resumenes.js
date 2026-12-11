@@ -45,7 +45,14 @@ const MODULO_EXISTENTE = {
   PRESTAMO_VIEJO: 'logistica', FOTOS_FALTANTES: 'logistica', CLIENTE_FUGANDOSE: 'vencimientos',
 };
 
-const primerNombre = (n) => String(n || '').trim().split(/\s+/)[0] || '';
+// ✅ LAU-001: si el usuario se llama como la empresa ("Extintores del Valle
+// SAS"), saludar con "Extintores" suena raro: en ese caso no se usa nombre.
+const PALABRAS_EMPRESA = /\b(s\.?\s?a\.?\s?s\.?|ltda|s\.?a\.?|sas|cia|extintores|empresa|seguridad|industrial|comercializadora|distribuidora)\b/i;
+const primerNombre = (n) => {
+  const t = String(n || '').trim();
+  if (!t || PALABRAS_EMPRESA.test(t) || t.includes('@')) return '';
+  return t.split(/\s+/)[0] || '';
+};
 
 function saludo(momento, usuario) {
   const nombre = primerNombre(usuario.nombre);
