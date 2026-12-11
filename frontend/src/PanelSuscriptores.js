@@ -50,6 +50,7 @@ const CATALOGO_MODULOS = [
   { key: 'qr',           label: 'QR Activos ⭐ (solo invitados)' },
   { key: 'llamadas_ia',  label: 'Llamadas IA — Lucy ⭐ (solo invitados)' },
  { key: 'anny_ia',      label: 'WhatsApp IA Anny ⭐ (solo invitados)' },
+  { key: 'lau_ia',       label: 'Asistente Lau ⭐ (solo invitados)' }, // ✅ LAU-001
   { key: 'inventario_pro', label: 'Inventario Inteligente ⭐ (solo invitados)' },
 ];
 
@@ -58,7 +59,7 @@ const CATALOGO_MODULOS = [
 // conceden si están marcadas explícitamente, y el backend las valida igual
 // (services/capacidadesTenant.js → PREMIUM). Si aquí se agrega una clave, debe
 // agregarse también allá, o el panel prometerá algo que el backend niega.
-const CLAVES_PREMIUM = ['llamadas_ia', 'anny_ia', 'inventario_pro'];
+const CLAVES_PREMIUM = ['llamadas_ia', 'anny_ia', 'inventario_pro', 'lau_ia']; // ✅ LAU-001
 
 const ESTADO_UI = {
   trial:      { txt: 'Prueba',     bg: '#eef2ff', col: '#5b5bd6' },

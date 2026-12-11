@@ -97,7 +97,8 @@ const CLAVES = ['taller', 'logistica', 'cxc', 'qr'];
 // ✅ INV-KARDEX-001: módulos comerciales premium. Semántica OPT-IN: solo se
 // conceden si la clave está listada explícitamente en users/{adminId}.modulos.
 // La convención "vacío = todo activo" NO aplica aquí.
-const PREMIUM = ['llamadas_ia', 'anny_ia', 'inventario_pro'];
+// ✅ LAU-001: 'lau_ia' — asistente Lau, solo la activa la SuperAdmin por suscriptor.
+const PREMIUM = ['llamadas_ia', 'anny_ia', 'inventario_pro', 'lau_ia'];
 
 // Todas activas = comportamiento histórico del sistema.
 const TODAS = Object.freeze(

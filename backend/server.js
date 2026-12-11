@@ -97,6 +97,8 @@ app.use('/api/cierre',    authenticate, require('./routes/cierre'));
 app.use('/api/finanzas',  authenticate, require('./routes/finanzas'));
 app.use('/api/reportes',  authenticate, require('./routes/reportes'));
 app.use('/api/alertas',   authenticate, require('./routes/alertas'));
+// ✅ LAU-001: asistente Lau (resúmenes por rol). Premium 'lau_ia', se valida dentro del router.
+app.use('/api/lau',       authenticate, require('./routes/lau'));
 app.use('/api/auditoria', authenticate, require('./routes/auditoria'));
 app.use('/api/compras',   authenticate, require('./routes/compras'));
 
@@ -137,6 +139,9 @@ app.listen(PORT, () => {
   iniciarCronWhatsapp();
   const { iniciarCronLlamadasIA } = require('./services/llamadasIAService');
   iniciarCronLlamadasIA();
+  // ✅ LAU-001: resúmenes de Lau (7:00 · 12:00 · 17:45, hora Colombia)
+  const { iniciarCronLau } = require('./services/lauCron');
+  iniciarCronLau();
   // ✅ NOVEDADES-001: avisos del calendario laboral colombiano
   const { iniciarCronNovedades } = require('./services/novedadesCron');
   iniciarCronNovedades();
