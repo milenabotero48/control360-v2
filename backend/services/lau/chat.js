@@ -204,10 +204,26 @@ async function preguntar(adminId, usuario, { mensaje, historial = [], pantalla =
     throw { codigo: 503, mensaje: 'En este momento no puedo responder. Intenta de nuevo en unos minutos.' };
   }
 
-  const respuesta = (r.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim()
-    || 'No pude armar una respuesta. ¿Me la preguntas de otra forma?';
+  const crudo = (r.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
+  const respuesta = limpiarFormato(crudo) || 'No pude armar una respuesta. ¿Me la preguntas de otra forma?';
   await registrarConsumo(adminId, usuario, uso, r.usage);
   return { respuesta, restantes: Math.max(0, MAX_PREGUNTAS_DIA - uso.n - 1) };
 }
 
-module.exports = { preguntar, construirSistema, modulosActivos, MANUALES, MAX_PREGUNTAS_DIA };
+// FIX LAU-004: el chat muestra texto plano; aunque el prompt pide no usar
+// markdown, el modelo a veces escribe **negritas**, # títulos o `código`.
+// Se limpian aquí para que el usuario no vea asteriscos.
+function limpiarFormato(t) {
+  return String(t || '')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/__(.+?)__/g, '$1')
+    .replace(/(^|[^*\w])\*(?!\s)([^*\n]+?)\*(?!\w)/g, '$1$2')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*[*-]\s+/gm, '• ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*{2,}/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+module.exports = { preguntar, limpiarFormato, construirSistema, modulosActivos, MANUALES, MAX_PREGUNTAS_DIA };
