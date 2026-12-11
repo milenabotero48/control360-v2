@@ -221,7 +221,7 @@ export default function LauBurbuja({ user, onNavegar, pantalla }) {
         display: 'flex', flexDirection: 'column', overflow: 'hidden', fontFamily: 'inherit', ...panelEstilo,
       }}>
         {/* Encabezado */}
-        <div style={{ background: 'linear-gradient(135deg,#1e1b4b 0%,#4338ca 60%,#7c3aed 100%)', padding: '14px 16px', display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ background: 'linear-gradient(135deg,#1e1b4b 0%,#4338ca 60%,#7c3aed 100%)', padding: '14px 16px', display: 'flex', alignItems: 'center', gap: 12, flexShrink: 0 }}>
           <img src={IMG[cara]} alt="Lau" width={46} height={46} style={{ borderRadius: '50%', border: '2px solid rgba(255,255,255,.7)', filter: pruebaVencida ? 'grayscale(1)' : 'none' }} />
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ color: '#fff', fontWeight: 800, fontSize: 16 }}>Lau</div>
@@ -240,7 +240,7 @@ export default function LauBurbuja({ user, onNavegar, pantalla }) {
         </div>
 
         {estado.activo && (
-          <div style={{ display: 'flex', background: '#fff', borderBottom: '1px solid #eef2f7' }}>
+          <div style={{ display: 'flex', background: '#fff', borderBottom: '1px solid #eef2f7', flexShrink: 0 }}>
             {[['resumen', 'Resumen del día'], ['chat', 'Pregúntame']].map(([k, t]) => (
               <button key={k} onClick={() => setVista(k)} style={{
                 flex: 1, border: 'none', background: 'transparent', cursor: 'pointer', padding: '10px 0', fontSize: 13, fontWeight: 800,
@@ -252,7 +252,8 @@ export default function LauBurbuja({ user, onNavegar, pantalla }) {
 
         {estado.activo && vista === 'chat' && (
           <>
-            <div style={{ overflowY: 'auto', padding: 14, background: '#f8fafc', flex: 1, minHeight: 260 }}>
+            {/* FIX LAU-004: minHeight 0 para que la caja de texto no quede oculta en pantallas bajas */}
+            <div style={{ overflowY: 'auto', padding: 14, background: '#f8fafc', flex: 1, minHeight: 0 }}>
               {chat.length === 0 && (
                 <>
                   <div style={{ fontSize: 13.5, color: '#334155', lineHeight: 1.5, marginBottom: 10 }}>
@@ -280,7 +281,7 @@ export default function LauBurbuja({ user, onNavegar, pantalla }) {
               {pensando && <div style={{ fontSize: 13, color: '#64748b', padding: '4px 2px' }}>Lau está escribiendo…</div>}
               <div ref={finChat} />
             </div>
-            <form onSubmit={(e) => { e.preventDefault(); enviar(pregunta); }} style={{ display: 'flex', gap: 8, padding: 10, borderTop: '1px solid #eef2f7', background: '#fff' }}>
+            <form onSubmit={(e) => { e.preventDefault(); enviar(pregunta); }} style={{ display: 'flex', gap: 8, padding: 10, borderTop: '1px solid #eef2f7', background: '#fff', flexShrink: 0 }}>
               <input value={pregunta} onChange={e => setPregunta(e.target.value)} maxLength={800} placeholder="Escribe tu pregunta…"
                 style={{ flex: 1, border: '1px solid #e2e8f0', borderRadius: 12, padding: '10px 12px', fontSize: 14, outline: 'none', minWidth: 0 }} />
               <button type="submit" disabled={pensando || !pregunta.trim()} style={{
