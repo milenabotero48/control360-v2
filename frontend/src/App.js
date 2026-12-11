@@ -20,6 +20,7 @@ import ModuloFinanzas from './ModuloFinanzas';
 import CierreAnual from './CierreAnual';   // ✅ CIERRE-ANUAL-001
 import ModuloReportes from './ModuloReportes'; // Ola 3 Bloque 2
 import CampanaAlertas from './CampanaAlertas'; // Ola 3 Bloque 3
+import LauBurbuja from './components/lau/LauBurbuja'; // ✅ LAU-002
 import GestionCaja from './GestionCaja';
 import GestionEgresos from './GestionEgresos';
 // ✅ EGRESO-VEHICULO-001 · NOMINA-PROVISIONES-001
@@ -649,6 +650,9 @@ export default function AppRoot() {
             </div>
           )}
         </main>
+
+        {/* ✅ LAU-002: burbuja de Lau. Se muestra sola solo si el suscriptor tiene Lau activa. */}
+        <LauBurbuja user={user} onNavegar={(k) => setCurrentPage(k)} />
 
         {/* Bottom nav móvil (oculto en desktop por CSS) */}
         <nav className="c360-bottomnav">

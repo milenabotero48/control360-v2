@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
+import LauPlanSuscriptor from './components/lau/LauPlanSuscriptor'; // ✅ LAU-DEMO-001
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PANEL MAESTRO DE SUSCRIPTORES — solo super-admin (Milena)
@@ -96,6 +97,7 @@ const PanelSuscriptores = () => {
 
   // Modal de módulos
   const [editMods, setEditMods] = useState(null);
+  const [lauPlan, setLauPlan] = useState(null); // ✅ LAU-DEMO-001
   const [modsSel, setModsSel] = useState([]);
 
   // ✅ LUCY-MINUTOS-001: tope de minutos de Lucy por suscriptor
@@ -539,6 +541,10 @@ const PanelSuscriptores = () => {
               {(s.modulos || []).includes('llamadas_ia') && (
                 <button style={st.btnGhost} onClick={() => abrirMinutos(s)}>📞 Minutos Lucy</button>
               )}
+              {/* ✅ LAU-DEMO-001: prueba de 15 días / plan pagado de Lau */}
+              {(s.modulos || []).includes('lau_ia') && (
+                <button style={st.btnGhost} onClick={() => setLauPlan(s)}>🤖 Plan Lau</button>
+              )}
               {/* ✅ ANNY-CONSUMO-026: consumo real del suscriptor, para facturarle.
                   Lista de módulos vacía = todos activos (invariante del sistema). */}
               {((s.modulos || []).length === 0 || (s.modulos || []).includes('anny_ia')) && (
@@ -875,6 +881,9 @@ const PanelSuscriptores = () => {
           </div>
         </div>
       )}
+
+      {/* ✅ LAU-DEMO-001 */}
+      {lauPlan && <LauPlanSuscriptor suscriptor={lauPlan} onCerrar={() => setLauPlan(null)} />}
 
       {/* ─── MODAL: MÓDULOS ─── */}
       {editMods && (
