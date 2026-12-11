@@ -14,7 +14,7 @@
 //   abrir la burbuja NO recalcula nada. Refresca cada 15 minutos.
 // ============================================================
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { lauApi, PAGINA_DE_MODULO, NOMBRE_MOMENTO, COLOR_NIVEL, guardado } from './lauApi';
+import { lauApi, PAGINA_DE_MODULO, NOMBRE_MOMENTO, COLOR_NIVEL, SUGERENCIAS, guardado } from './lauApi';
 import LauAjustes from './LauAjustes';
 
 const IMG = { principal: '/lau/principal.png', preocupada: '/lau/preocupada.png', celebrando: '/lau/celebrando.png' };
@@ -29,7 +29,7 @@ const hora = (iso) => {
   catch (e) { return ''; }
 };
 
-export default function LauBurbuja({ user, onNavegar }) {
+export default function LauBurbuja({ user, onNavegar, pantalla }) {
   const uid = user?.uid || user?.id || user?._id || user?.email || 'yo';
   const claveRes = `lau_pos_${uid}`;
   const [estado, setEstado] = useState(null);
@@ -43,6 +43,29 @@ export default function LauBurbuja({ user, onNavegar }) {
   const [arrastre, setArrastre] = useState(null);
   const [globo, setGlobo] = useState(false);
   const movido = useRef(false);
+  // ✅ LAU-003: chat con los manuales
+  const [vista, setVista] = useState('resumen');
+  const [chat, setChat] = useState([]);
+  const [pregunta, setPregunta] = useState('');
+  const [pensando, setPensando] = useState(false);
+  const finChat = useRef(null);
+  useEffect(() => { if (finChat.current) finChat.current.scrollIntoView({ block: 'end' }); }, [chat, pensando]);
+
+  const enviar = async (texto) => {
+    const t = String(texto || '').trim();
+    if (!t || pensando) return;
+    const historial = chat.slice(-12);
+    setChat(c => [...c, { rol: 'user', texto: t }]);
+    setPregunta('');
+    setPensando(true);
+    try {
+      const r = await lauApi.chat(t, historial, pantalla);
+      setChat(c => [...c, { rol: 'lau', texto: r.respuesta }]);
+    } catch (e) {
+      setChat(c => [...c, { rol: 'lau', texto: e?.response?.data?.error || 'No pude responder en este momento. Intenta de nuevo.', error: true }]);
+    }
+    setPensando(false);
+  };
 
   // ─── Datos ─────────────────────────────────────────────────────────────
   const cargar = useCallback(async () => {
@@ -216,6 +239,59 @@ export default function LauBurbuja({ user, onNavegar }) {
           <button onClick={() => setAbierto(false)} title="Cerrar" style={btnIcono}>✕</button>
         </div>
 
+        {estado.activo && (
+          <div style={{ display: 'flex', background: '#fff', borderBottom: '1px solid #eef2f7' }}>
+            {[['resumen', 'Resumen del día'], ['chat', 'Pregúntame']].map(([k, t]) => (
+              <button key={k} onClick={() => setVista(k)} style={{
+                flex: 1, border: 'none', background: 'transparent', cursor: 'pointer', padding: '10px 0', fontSize: 13, fontWeight: 800,
+                color: vista === k ? '#4f46e5' : '#94a3b8', borderBottom: vista === k ? '3px solid #4f46e5' : '3px solid transparent',
+              }}>{t}</button>
+            ))}
+          </div>
+        )}
+
+        {estado.activo && vista === 'chat' && (
+          <>
+            <div style={{ overflowY: 'auto', padding: 14, background: '#f8fafc', flex: 1, minHeight: 260 }}>
+              {chat.length === 0 && (
+                <>
+                  <div style={{ fontSize: 13.5, color: '#334155', lineHeight: 1.5, marginBottom: 10 }}>
+                    Hola, soy Lau 👋 Pregúntame cómo hacer algo en Control360 y te explico paso a paso.
+                  </div>
+                  {(SUGERENCIAS[user?.role] || SUGERENCIAS.admin).map(s => (
+                    <button key={s} onClick={() => enviar(s)} style={{
+                      display: 'block', width: '100%', textAlign: 'left', border: '1px solid #ddd6fe', background: '#fff', color: '#4338ca',
+                      borderRadius: 12, padding: '9px 12px', marginBottom: 6, cursor: 'pointer', fontSize: 13, fontWeight: 600,
+                    }}>{s}</button>
+                  ))}
+                </>
+              )}
+              {chat.map((m, i) => (
+                <div key={i} style={{ display: 'flex', justifyContent: m.rol === 'user' ? 'flex-end' : 'flex-start', marginBottom: 8 }}>
+                  <div style={{
+                    maxWidth: '86%', padding: '9px 12px', borderRadius: 14, fontSize: 13.5, lineHeight: 1.5, whiteSpace: 'pre-line',
+                    background: m.rol === 'user' ? 'linear-gradient(135deg,#7c3aed,#4f46e5)' : (m.error ? '#fef2f2' : '#fff'),
+                    color: m.rol === 'user' ? '#fff' : (m.error ? '#991b1b' : '#1e293b'),
+                    border: m.rol === 'user' ? 'none' : '1px solid #e2e8f0',
+                    borderBottomRightRadius: m.rol === 'user' ? 4 : 14, borderBottomLeftRadius: m.rol === 'user' ? 14 : 4,
+                  }}>{m.texto}</div>
+                </div>
+              ))}
+              {pensando && <div style={{ fontSize: 13, color: '#64748b', padding: '4px 2px' }}>Lau está escribiendo…</div>}
+              <div ref={finChat} />
+            </div>
+            <form onSubmit={(e) => { e.preventDefault(); enviar(pregunta); }} style={{ display: 'flex', gap: 8, padding: 10, borderTop: '1px solid #eef2f7', background: '#fff' }}>
+              <input value={pregunta} onChange={e => setPregunta(e.target.value)} maxLength={800} placeholder="Escribe tu pregunta…"
+                style={{ flex: 1, border: '1px solid #e2e8f0', borderRadius: 12, padding: '10px 12px', fontSize: 14, outline: 'none', minWidth: 0 }} />
+              <button type="submit" disabled={pensando || !pregunta.trim()} style={{
+                border: 'none', borderRadius: 12, padding: '0 16px', fontWeight: 800, color: '#fff', cursor: 'pointer',
+                background: pensando || !pregunta.trim() ? '#cbd5e1' : 'linear-gradient(135deg,#7c3aed,#4f46e5)',
+              }}>Enviar</button>
+            </form>
+          </>
+        )}
+
+        {(vista === 'resumen' || !estado.activo) && (<>
         <div style={{ overflowY: 'auto', padding: 14, background: '#f8fafc', flex: 1 }}>
           {pruebaVencida && (
             <Tarjeta nivel="info">
@@ -275,6 +351,7 @@ export default function LauBurbuja({ user, onNavegar }) {
           <span>Arrastra la burbuja para moverla</span>
           <button onClick={cargar} style={{ border: 'none', background: 'transparent', color: '#4f46e5', fontWeight: 700, fontSize: 12, cursor: 'pointer' }}>↻ Actualizar</button>
         </div>
+        </>)}
       </div>
     </>
   );

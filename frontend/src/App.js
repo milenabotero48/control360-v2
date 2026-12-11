@@ -652,7 +652,7 @@ export default function AppRoot() {
         </main>
 
         {/* ✅ LAU-002: burbuja de Lau. Se muestra sola solo si el suscriptor tiene Lau activa. */}
-        <LauBurbuja user={user} onNavegar={(k) => setCurrentPage(k)} />
+        <LauBurbuja user={user} pantalla={currentPage} onNavegar={(k) => setCurrentPage(k)} />
 
         {/* Bottom nav móvil (oculto en desktop por CSS) */}
         <nav className="c360-bottomnav">

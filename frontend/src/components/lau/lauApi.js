@@ -13,6 +13,8 @@ export const lauApi = {
   hoy: () => axios.get(`${API}/lau/hoy`, { headers: headers() }).then(r => r.data),
   config: () => axios.get(`${API}/lau/config`, { headers: headers() }).then(r => r.data),
   guardarConfig: (alertas) => axios.put(`${API}/lau/config`, { alertas }, { headers: headers() }).then(r => r.data),
+  // ✅ LAU-003
+  chat: (mensaje, historial, pantalla) => axios.post(`${API}/lau/chat`, { mensaje, historial, pantalla }, { headers: headers() }).then(r => r.data),
   // SuperAdmin
   planDe: (adminId) => axios.get(`${API}/lau/superadmin/${adminId}`, { headers: headers() }).then(r => r.data),
   iniciarDemo: (adminId, dias = 15) => axios.post(`${API}/lau/superadmin/${adminId}/demo`, { dias }, { headers: headers() }).then(r => r.data),
@@ -42,6 +44,15 @@ export const NOMBRE_ALERTA = {
   RUTA_DEL_DIA: 'Mensajero: ruta del día',
   RUTA_SIN_GESTIONAR: 'Mensajero: ruta sin gestionar',
   PROVISIONALES: 'Egresos provisionales sin legalizar',
+};
+
+// ✅ LAU-003: preguntas de ejemplo según el rol, para arrancar el chat.
+export const SUGERENCIAS = {
+  admin: ['¿Cómo pago la prima?', '¿Cómo anulo una orden?', '¿Por qué la utilidad no coincide con la caja?'],
+  tesoreria: ['¿Cómo valido un pago por transferencia?', '¿Cómo registro un abono de un cliente?', '¿Cómo legalizo un egreso provisional?'],
+  comercial: ['¿Cómo creo una orden de servicio?', '¿Cómo reviso si un cliente ya fue llamado?', '¿Qué hago si el cliente pide otra fecha de recarga?'],
+  taller: ['¿Cómo doy recibido a los equipos?', '¿Cómo registro un defecto?', '¿Qué hago si falta un extintor?'],
+  mensajero: ['¿Cómo entrego y cobro una orden?', '¿Qué hago si el cliente no pagó?', '¿Cómo subo la foto de la entrega?'],
 };
 
 export const NOMBRE_MOMENTO = { manana: 'Resumen de la mañana', mediodia: 'Aviso de mediodía', cierre: 'Cierre del día' };

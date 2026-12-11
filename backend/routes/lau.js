@@ -8,6 +8,7 @@
 //   GET  /api/lau/config              umbrales de las alertas (solo Admin)
 //   PUT  /api/lau/config              guardar umbrales (solo Admin)
 //   POST /api/lau/generar             generar ya un resumen, para pruebas (solo Admin)
+//   POST /api/lau/chat                pregunta de uso, respondida con los manuales (LAU-003)
 //   GET  /api/lau/superadmin/:adminId          plan de Lau de un suscriptor
 //   POST /api/lau/superadmin/:adminId/demo     iniciar prueba de 15 días
 //   POST /api/lau/superadmin/:adminId/pagado   pasar a plan pagado
@@ -24,6 +25,7 @@ const { estadoLau, iniciarDemo, marcarPagado, DIAS_DEMO } = require('../services
 const { obtenerConfig, guardarConfig, CATALOGO } = require('../services/lau/config');
 const { generarResumenesTenant, resumenesDelDia, bienvenida, MOMENTOS } = require('../services/lau/resumenes');
 const { hoyCO } = require('../services/lau/datos');
+const { preguntar } = require('../services/lau/chat'); // ✅ LAU-003
 
 const adminDe = (req) => req.adminId || req.user?.uid || req.user?.id;
 const usuarioDe = (req) => ({
@@ -56,13 +58,36 @@ router.get('/estado', async (req, res) => {
   }
 });
 
+const ultimaAutoGeneracion = new Map();
 router.get('/hoy', requiereLau, async (req, res) => {
   try {
     const adminId = adminDe(req);
     const usuario = usuarioDe(req);
     const fecha = hoyCO();
+    // ✅ LAU-003: si Lau se activó hoy después de la hora del resumen (o el
+    // usuario es nuevo), no hay nada que mostrar hasta el día siguiente. En
+    // ese caso se genera YA el resumen que corresponde a esta hora. El
+    // candado de lau_corridas evita duplicados si varios abren a la vez.
+    let delDia = await resumenesDelDia(adminId, usuario.id, fecha);
+    if (!Object.keys(delDia).length) {
+      const co = new Date(Date.now() - 5 * 3600 * 1000);
+      const min = co.getUTCHours() * 60 + co.getUTCMinutes();
+      const momento = min >= 17 * 60 + 45 ? 'cierre' : 'manana';
+      try {
+        const g = await generarResumenesTenant(adminId, momento, { fecha });
+        // Ya se había generado (usuario nuevo o creado después): se rehace solo
+        // si es el primer uso del día y no hay documento para esta persona.
+        if (!g.generado && ultimaAutoGeneracion.get(`${adminId}_${fecha}_${momento}`) !== true) {
+          ultimaAutoGeneracion.set(`${adminId}_${fecha}_${momento}`, true);
+          await generarResumenesTenant(adminId, momento, { fecha, forzar: true });
+        }
+        delDia = await resumenesDelDia(adminId, usuario.id, fecha);
+      } catch (e) {
+        console.error('[LAU-003] generación al abrir falló:', e.message);
+      }
+    }
     const [resumenes, bienv] = await Promise.all([
-      resumenesDelDia(adminId, usuario.id, fecha),
+      Promise.resolve(delDia),
       bienvenida(adminId, usuario).catch(e => {
         console.error('[LAU-001] bienvenida:', e.message);
         return null;
@@ -113,6 +138,22 @@ router.post('/generar', requiereLau, soloAdmin, async (req, res) => {
     res.json({ ...r, resumen: propios[momento] || null });
   } catch (e) {
     res.status(500).json({ error: e.message });
+  }
+});
+
+// ✅ LAU-003: chat de ayuda con los manuales (según los módulos del suscriptor)
+router.post('/chat', requiereLau, async (req, res) => {
+  try {
+    const r = await preguntar(adminDe(req), usuarioDe(req), {
+      mensaje: req.body?.mensaje,
+      historial: req.body?.historial,
+      pantalla: String(req.body?.pantalla || '').slice(0, 40),
+    });
+    res.json(r);
+  } catch (e) {
+    if (e && e.codigo) return res.status(e.codigo).json({ error: e.mensaje });
+    console.error('[LAU-003] chat:', e?.message || e);
+    res.status(500).json({ error: 'No pude responder en este momento' });
   }
 });
 
