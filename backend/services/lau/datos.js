@@ -147,7 +147,7 @@ function crearContexto(adminId, opciones = {}) {
     ordenesAbiertas: () => una('ordenesAbiertas', async () => {
       const campos = ['estado', 'createdAt', 'updatedAt', 'creadoPor', 'mensajeroId', 'mensajeroNombre',
         'fechaProgramada', 'numeroOrden', 'clienteNombre', 'fechaEnTaller', 'historialEstados', 'tipoOrden',
-        'tallerRecepcion'];
+        'tallerRecepcion', 'tallerCompletado', 'items'];
       const snap = await leerConFallback(
         baseOrders.where('estado', 'in', ESTADOS_ABIERTOS).select(...campos),
         baseOrders.select(...campos),

@@ -304,24 +304,46 @@ async function LLAMADAS_BAJO_META(ctx, cfg, _todo, modo = 'mediodia') {
 // TALLER
 // ════════════════════════════════════════════════════════════════════════════
 
+// ✅ LAU-001: mismos filtros de la pantalla de Taller (routes/workshop.js,
+// GET /ordenes). Si cambian allá, cambiar aquí: Lau debe ver lo mismo que Pedro.
+const CATEGORIAS_TALLER = ['recarga', 'mantenimiento', 'prueba hidrostatica', 'prueba hidrostática',
+  'hidrostatica', 'hidrostática', 'extintor', 'extintores'];
+const esItemTaller = (item = {}) => CATEGORIAS_TALLER.some(c => String(item.categoria || '').toLowerCase().includes(c));
+const visibleEnTaller = (o) => o.tallerCompletado !== true
+  && (o.items || []).some(i => esItemTaller(i) && !i.esCambio);
+
 async function EQUIPOS_SIN_RECIBIR(ctx, cfg) {
   const abiertas = await ctx.ordenesAbiertas();
   if (!abiertas) return [];
+  const items = [];
+  // Órdenes en estado "En Taller" que la pantalla de Taller NO muestra (ya
+  // marcadas como terminadas o sin equipos de taller). Nadie las ve y quedan
+  // atascadas para siempre: solo el gerente puede avanzarlas o anularlas.
+  const invisibles = abiertas.filter(o => o.estado === 'en_taller' && o.tipoOrden !== 'produccion' && !visibleEnTaller(o));
+  if (invisibles.length) {
+    items.push({
+      tipo: 'EQUIPOS_SIN_RECIBIR', nivel: 'rojo', modulo: 'ordenes', usuarioRol: 'admin', cantidad: invisibles.length,
+      texto: `${plural(invisibles.length, 'orden figura', 'órdenes figuran')} "En Taller" pero no ${invisibles.length === 1 ? 'aparece' : 'aparecen'} en la pantalla del taller, así que nadie ${invisibles.length === 1 ? 'la' : 'las'} va a avanzar: `
+        + invisibles.slice(0, 5).map(o => `${o.numeroOrden || o.id} (${o.clienteNombre || ''})`).join(', ')
+        + '. Ábrelas en Órdenes y avánzalas o anúlalas.',
+      datos: { ordenes: invisibles.slice(0, 20).map(o => ({ id: o.id, numeroOrden: o.numeroOrden, clienteNombre: o.clienteNombre })) },
+    });
+  }
   // ✅ LAU-001: misma señal que la pantalla de Taller — el botón "Recibir
   // equipos" aparece mientras la orden NO tiene `tallerRecepcion`.
-  const enTaller = abiertas.filter(o => o.estado === 'en_taller' && o.tipoOrden !== 'produccion');
-  if (!enTaller.length) return [];
+  const enTaller = abiertas.filter(o => o.estado === 'en_taller' && o.tipoOrden !== 'produccion' && visibleEnTaller(o));
+  if (!enTaller.length) return items;
   const limite = Date.now() - cfg.umbral * HORA_MS;
   const pendientes = enTaller
     .filter(o => !o.tallerRecepcion)
     .map(o => ({ ...o, desde: entradaAEstado(o) }))
     .filter(o => o.desde && o.desde.getTime() < limite)
     .sort((a, b) => a.desde - b.desde);
-  if (!pendientes.length) return [];
+  if (!pendientes.length) return items;
   const masVieja = pendientes[0];
   const horas = Math.floor((Date.now() - masVieja.desde.getTime()) / HORA_MS);
   const hace = horas >= 48 ? `${Math.floor(horas / 24)} días` : `${horas} horas`;
-  return [{
+  return [...items, {
     tipo: 'EQUIPOS_SIN_RECIBIR', nivel: 'rojo', modulo: 'taller', cantidad: pendientes.length,
     texto: `${plural(pendientes.length, 'orden llegó', 'órdenes llegaron')} al taller sin que se diera "Recibir equipos". `
       + `La más antigua es la ${masVieja.numeroOrden || ''} (${masVieja.clienteNombre || ''}), hace ${hace}.`,
