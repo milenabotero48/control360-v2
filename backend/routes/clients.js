@@ -119,8 +119,14 @@ router.get('/', authenticate, async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 router.post('/verificar', authenticate, async (req, res) => {
   try {
-    const { nit, nombre } = req.body;
-    const resultado = { nitDuplicado: false, nombreSimilar: false, clienteExistente: null, similares: [] };
+    const { nit, nombre, empresaId } = req.body;
+    const resultado = { nitDuplicado: false, nombreSimilar: false, clienteExistente: null, similares: [], enOtraEmpresa: [] };
+    // ✅ CLIENTES-EMPRESA-001: un suscriptor con 2 empresas puede tener el
+    // mismo cliente en cada una (cada ficha factura a su empresa). Igual que
+    // POST /clients, aquí solo es duplicado si está en la MISMA empresa; si
+    // está en otra, se informa sin bloquear. Sin empresaId → regla anterior.
+    const mismaEmpresa = (d) => !empresaId || (d.empresaId || '') === empresaId;
+    const nombreEmpresa = (d) => d.empresaNombre || 'otra empresa';
 
     // ── AISLAMIENTO SAAS (Ola 3 fix) ─────────────────────────────────────
     // Antes esta verificación buscaba el NIT en TODA la base de datos: a un
@@ -135,11 +141,13 @@ router.post('/verificar', authenticate, async (req, res) => {
         .where('adminId', '==', adminIdVerif)
         .where('nit', '==', nit.toString())
         .get();
-      if (!nitSnap.empty) {
+      const enMisma = nitSnap.docs.find(d => mismaEmpresa(d.data()));
+      if (enMisma) {
         resultado.nitDuplicado = true;
-        resultado.clienteExistente = { id: nitSnap.docs[0].id, ...nitSnap.docs[0].data() };
+        resultado.clienteExistente = { id: enMisma.id, ...enMisma.data() };
         return res.json(resultado);
       }
+      nitSnap.docs.forEach(d => resultado.enOtraEmpresa.push({ id: d.id, nombre: d.data().nombre || '', empresaNombre: nombreEmpresa(d.data()) }));
     }
 
     // Verificar nombre similar — solo dentro del tenant
@@ -151,7 +159,11 @@ router.post('/verificar', authenticate, async (req, res) => {
       todosSnap.forEach(doc => {
         const data = doc.data();
         if (nombreSimilar(nombre, data.nombre || '')) {
-          similares.push({ id: doc.id, nombre: data.nombre || data.name || 'Sin nombre', nit: data.nit });
+          if (mismaEmpresa(data)) {
+            similares.push({ id: doc.id, nombre: data.nombre || data.name || 'Sin nombre', nit: data.nit });
+          } else if (!resultado.enOtraEmpresa.some(x => x.id === doc.id)) {
+            resultado.enOtraEmpresa.push({ id: doc.id, nombre: data.nombre || '', empresaNombre: nombreEmpresa(data) });
+          }
         }
       });
       if (similares.length > 0) {

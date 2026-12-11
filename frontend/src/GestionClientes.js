@@ -367,13 +367,19 @@ const GestionClientes = ({ user, empresas = [] }) => {
   };
 
   // ─── VERIFICAR DUPLICADOS ─────────────────────────────────────────────────
+  const avisoOtraEmpresa = useRef('');   // ✅ CLIENTES-EMPRESA-001
   const verificarDuplicados = async () => {
     if (!form.nit && !form.nombre) return true;
     try {
+      // ✅ CLIENTES-EMPRESA-001: se envía la empresa; el mismo cliente en la
+      // OTRA empresa del suscriptor no bloquea, solo se informa al guardar.
       const res = await axios.post(`${API}/clients/verificar`, {
-        nit: form.nit, nombre: form.nombre
+        nit: form.nit, nombre: form.nombre, empresaId: form.empresaId
       }, { headers });
       const data = res.data;
+      avisoOtraEmpresa.current = (data.enOtraEmpresa || []).length
+        ? ` · También existe en ${[...new Set(data.enOtraEmpresa.map(x => x.empresaNombre))].join(', ')}`
+        : '';
 
       if (data.nitDuplicado) {
         setAlerta({
@@ -455,14 +461,19 @@ const GestionClientes = ({ user, empresas = [] }) => {
         setExito('Cliente actualizado correctamente ✓');
       } else {
         await axios.post(`${API}/clients`, payload, { headers });
-        setExito('Cliente creado correctamente ✓');
+        setExito(`Cliente creado correctamente ✓${avisoOtraEmpresa.current || ''}`);
+        avisoOtraEmpresa.current = '';
       }
       await cargarClientes();
       setTimeout(() => { setMostrarForm(false); setExito(''); }, 1500);
     } catch (err) {
       const msg = err.response?.data?.error || 'Error al guardar';
       if (err.response?.status === 409) {
-        setAlerta({ tipo: 'nit', mensaje: msg, clienteExistente: err.response.data.clienteExistente });
+        // ✅ CLIENTES-EMPRESA-001: el duplicado por celular/teléfono o nombre en
+        // la misma empresa se puede confirmar (el servidor ya lo permite con
+        // confirmarDuplicado); el NIT repetido en la misma empresa no.
+        const d409 = err.response.data || {};
+        setAlerta({ tipo: d409.duplicadoPor ? 'confirmable' : 'nit', mensaje: msg, clienteExistente: d409.clienteExistente });
       } else {
         setError(msg);
       }
@@ -1102,7 +1113,7 @@ const GestionClientes = ({ user, empresas = [] }) => {
             {alerta && (
               <div style={s.alertaBox}>
                 <p style={{ margin: '0 0 8px', fontWeight: 700 }}>⚠️ {alerta.mensaje}</p>
-                {alerta.tipo === 'nit' && alerta.clienteExistente && (
+                {(alerta.tipo === 'nit' || alerta.tipo === 'confirmable') && alerta.clienteExistente && (
                   <div style={s.clienteExistenteBox}>
                     <strong>{alerta.clienteExistente.nombre}</strong>
                     <span> — NIT: {alerta.clienteExistente.nit}</span>
@@ -1113,8 +1124,8 @@ const GestionClientes = ({ user, empresas = [] }) => {
                     <strong>{s2.nombre}</strong>{s2.nit && <span> — NIT: {s2.nit}</span>}
                   </div>
                 ))}
-                {alerta.tipo === 'nombre' && (
-                  <div style={{ display: 'flex', gap: '10px', marginTop: '12px' }}>
+                {(alerta.tipo === 'nombre' || alerta.tipo === 'confirmable') && (
+                  <div style={{ display: 'flex', gap: '10px', marginTop: '12px', flexWrap: 'wrap' }}>
                     <button onClick={() => { setAlerta(null); guardar(true); }} style={s.btnGuardar}>Es un cliente diferente, guardar igual</button>
                     <button onClick={() => setAlerta(null)} style={s.btnCancelar}>Cancelar</button>
                   </div>

@@ -826,6 +826,8 @@ const GestionCxC = ({ user }) => {
   const [formasPagoConfig, setFormasPagoConfig] = useState([]);
   const [empresas, setEmpresas]       = useState([]);
   const [buscar, setBuscar]           = useState('');
+  // ✅ CXC-EMPRESA-001: filtro por empresa que factura ('' = todas, '__sin__' = órdenes sin empresa)
+  const [empresaFiltro, setEmpresaFiltro] = useState('');
   const [modalDetalle, setModalDetalle]   = useState(null);
   const [modalCobranza, setModalCobranza] = useState(null);
   const [modalGestion, setModalGestion]   = useState(null);
@@ -952,18 +954,74 @@ const GestionCxC = ({ user }) => {
   const buscarDiferido = useDeferredValue(buscar);
   const filtrando = buscar !== buscarDiferido;
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  // ✅ CXC-EMPRESA-001 — cartera por empresa que factura
+  // Cada orden de cartera ya trae `empresaId` desde el servidor
+  // (carteraService). Al filtrar, cada cliente se queda solo con las órdenes
+  // de esa empresa y se recalculan saldo, días y bloqueo con las mismas reglas
+  // del servidor: días desde la factura; una orden sin factura no bloquea.
+  // También se fija `empresaId` del cliente cuando todas sus órdenes son de
+  // una sola empresa, para que el estado de cuenta salga con el membrete y la
+  // cuenta bancaria correctos (antes caía siempre en la primera empresa).
+  // ═══════════════════════════════════════════════════════════════════════════
+  const recalcularCliente = useCallback((c, ordenes) => {
+    const hoy = new Date();
+    let totalPendiente = 0, diasVencido = 0, fechaMasAntigua = null, bloqueado = false, tieneFacturasPendientes = false;
+    for (const o of ordenes) {
+      totalPendiente += o.saldoPendiente || 0;
+      if (o.facturaPendiente) tieneFacturasPendientes = true;
+      const base = o.fechaConciliacion || o.fechaFactura || o.fechaCreacion;
+      const dias = base ? Math.floor((hoy - new Date(base)) / 86400000) : 0;
+      if (dias > diasVencido) { diasVencido = dias; fechaMasAntigua = base; }
+      if (dias >= diasBloqueo && !o.facturaPendiente) bloqueado = true;
+    }
+    const ids = [...new Set(ordenes.map(o => o.empresaId || ''))];
+    return {
+      ...c, ordenes, totalPendiente, diasVencido, fechaMasAntigua, bloqueado, tieneFacturasPendientes,
+      empresaId: ids.length === 1 && ids[0] ? ids[0] : (c.empresaId || ''),
+    };
+  }, [diasBloqueo]);
+
+  const clientesEmpresa = useMemo(() => {
+    if (!empresaFiltro) {
+      // Sin filtro: mismos números del servidor; solo se completa empresaId.
+      return clientes.map(c => {
+        const ids = [...new Set((c.ordenes || []).map(o => o.empresaId || ''))];
+        return ids.length === 1 && ids[0] && !c.empresaId ? { ...c, empresaId: ids[0] } : c;
+      });
+    }
+    const coincide = (o) => empresaFiltro === '__sin__' ? !o.empresaId : o.empresaId === empresaFiltro;
+    return clientes
+      .map(c => {
+        const ordenes = (c.ordenes || []).filter(coincide);
+        return ordenes.length ? recalcularCliente(c, ordenes) : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.diasVencido - a.diasVencido);
+  }, [clientes, empresaFiltro, recalcularCliente]);
+
+  // Totales por empresa para las pastillas del filtro.
+  const totalesEmpresa = useMemo(() => {
+    const t = {};
+    for (const c of clientes) for (const o of (c.ordenes || [])) {
+      const k = o.empresaId || '__sin__';
+      t[k] = (t[k] || 0) + (o.saldoPendiente || 0);
+    }
+    return t;
+  }, [clientes]);
+
   const clientesFiltrados = useMemo(() => {
     const q = buscarDiferido.trim().toLowerCase();
-    if (!q) return clientes;
-    return clientes.filter(c =>
+    if (!q) return clientesEmpresa;
+    return clientesEmpresa.filter(c =>
       (c.clienteNombre || '').toLowerCase().includes(q) ||
       (c.clienteNit || '').includes(q)
     );
-  }, [clientes, buscarDiferido]);
+  }, [clientesEmpresa, buscarDiferido]);
 
-  const totalCartera = clientes.reduce((s, c) => s + c.totalPendiente, 0);
-  const clientesVencidos = clientes.filter(c => c.diasVencido >= diasBloqueo).length;
-  const clientesAlerta = clientes.filter(c => c.diasVencido >= 30 && c.diasVencido < diasBloqueo).length;
+  const totalCartera = clientesEmpresa.reduce((s, c) => s + c.totalPendiente, 0);
+  const clientesVencidos = clientesEmpresa.filter(c => c.diasVencido >= diasBloqueo).length;
+  const clientesAlerta = clientesEmpresa.filter(c => c.diasVencido >= 30 && c.diasVencido < diasBloqueo).length;
 
   return (
     <div style={{ ...s.wrapper, padding: isMobile ? '16px 12px' : '32px' }}>
@@ -1097,7 +1155,7 @@ const GestionCxC = ({ user }) => {
         </div>
         <div style={s.kpiCard}>
           <span style={s.kpiLabel}>Clientes con deuda</span>
-          <span style={{ ...s.kpiValor, color: '#7c3aed' }}>{clientes.length}</span>
+          <span style={{ ...s.kpiValor, color: '#7c3aed' }}>{clientesEmpresa.length}</span>
         </div>
         <div style={{ ...s.kpiCard, background: '#fffbeb', border: '1px solid #fcd34d' }}>
           <span style={s.kpiLabel}>⚠️ En alerta</span>
@@ -1108,6 +1166,31 @@ const GestionCxC = ({ user }) => {
           <span style={{ ...s.kpiValor, color: '#dc2626' }}>{clientesVencidos}</span>
         </div>
       </div>
+
+      {/* ✅ CXC-EMPRESA-001: filtro por empresa que factura (solo si hay 2 o más) */}
+      {empresas.length > 1 && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+          {[
+            { id: '', label: 'Todas las empresas', total: Object.values(totalesEmpresa).reduce((a, b) => a + b, 0) },
+            ...empresas.map(e => ({ id: e.id, label: e.name || e.nombre || 'Empresa', total: totalesEmpresa[e.id] || 0 })),
+            ...(totalesEmpresa.__sin__ ? [{ id: '__sin__', label: 'Sin empresa', total: totalesEmpresa.__sin__ }] : []),
+          ].map(op => {
+            const activo = empresaFiltro === op.id;
+            return (
+              <button key={op.id || 'todas'} onClick={() => setEmpresaFiltro(op.id)}
+                style={{
+                  padding: '8px 14px', borderRadius: 999, cursor: 'pointer', fontSize: 13, fontWeight: 700,
+                  border: activo ? '2px solid #7c3aed' : '1px solid #e5e7eb',
+                  background: activo ? '#f5f3ff' : '#fff', color: activo ? '#6d28d9' : '#374151',
+                  display: 'flex', flexDirection: 'column', alignItems: 'flex-start', lineHeight: 1.3,
+                }}>
+                <span>🏢 {op.label}</span>
+                <span style={{ fontSize: 12, fontWeight: 600, color: '#dc2626' }}>{fmt(op.total)}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* BÚSQUEDA */}
       <div style={{ marginBottom: 16 }}>
