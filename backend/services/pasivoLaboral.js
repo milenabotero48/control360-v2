@@ -204,6 +204,9 @@ function planificarAplicacion(provisiones = [], concepto, monto, filtro = {}) {
   const candidatas = provisiones
     .filter(provisionVigente)
     .filter(p => !filtro.empleadoId || p.empleadoId === filtro.empleadoId)
+    // ✅ PRIMA-LEGAL-001: la prima de un semestre solo descarga los meses de ese semestre
+    .filter(p => !filtro.periodoDesde || periodoDeProvision(p) >= filtro.periodoDesde)
+    .filter(p => !filtro.periodoHasta || periodoDeProvision(p) <= filtro.periodoHasta)
     .filter(p => saldoProvision(p, concepto) > 0)
     // FIFO: la obligación más antigua se descarga primero
     .sort((a, b) => {
@@ -600,6 +603,78 @@ function resumenPeriodosPILA(provisiones = [], comprobantes = [], hoyISO = '', o
     .sort((a, b) => a.periodo.localeCompare(b.periodo));
 }
 
+// ═════════════════════════════════════════════════════════════════════════════
+// ✅ PRIMA-LEGAL-001 — semestres y anticipo de prima
+// ─────────────────────────────────────────────────────────────────────────────
+// La prima de diciembre se paga el 20, antes de que diciembre se cause. La
+// parte que todavía no está provisionada NO es gasto en ese momento: queda
+// como "prima pagada por anticipado" en el pago, y cuando se causa el mes
+// (a mano, retroactivo o automático) la provisión de prima de ese mes se da
+// por pagada con ese anticipo. Así no se duplica el gasto en el ERI ni el
+// pasivo queda inflado.
+// ═════════════════════════════════════════════════════════════════════════════
+
+/** '2026-12' → '2026-2' · '2026-03' → '2026-1' */
+const semestreDePeriodo = (periodo) => {
+  const [a, m] = String(periodo || '').split('-').map(Number);
+  if (!a || !m) return '';
+  return `${a}-${m <= 6 ? 1 : 2}`;
+};
+
+/** '2026-2' → { anio: 2026, semestre: 2, periodoDesde: '2026-07', periodoHasta: '2026-12' } */
+const rangoSemestre = (clave) => {
+  const [a, s] = String(clave || '').split('-').map(Number);
+  const semestre = s === 1 ? 1 : 2;
+  return {
+    anio: a, semestre, clave: `${a}-${semestre}`,
+    periodoDesde: `${a}-${semestre === 1 ? '01' : '07'}`,
+    periodoHasta: `${a}-${semestre === 1 ? '06' : '12'}`,
+  };
+};
+
+/** Semestre al que corresponde un pago de prima. Los pagos viejos no lo guardaban: se deduce de la fecha. */
+const semestreDePagoPrima = (pago) => pago?.semestrePrima || semestreDePeriodo(String(pago?.fecha || '').slice(0, 7));
+
+/** Prima causada en un semestre para un empleado (provisiones vigentes). */
+const primaCausadaEnSemestre = (provisiones = [], empleadoId, clave) => {
+  const r = rangoSemestre(clave);
+  return provisiones
+    .filter(provisionVigente)
+    .filter(p => p.empleadoId === empleadoId)
+    .filter(p => { const per = periodoDeProvision(p); return per >= r.periodoDesde && per <= r.periodoHasta; })
+    .reduce((a, p) => a + valorCausado(p, 'prima'), 0);
+};
+
+/**
+ * Cruzador de anticipos de prima. Recibe los pagos de prima (docs de
+ * pagos_prestaciones con `id`) y devuelve una función que, para cada provisión
+ * nueva, dice cuánto de su prima ya está pagada por anticipado y de qué pagos.
+ * Lleva el saldo en memoria, así que se puede llamar varias veces seguidas
+ * (causación de varios empleados o varios meses) sin pasarse.
+ */
+const crearCruzadorAnticipos = (pagos = []) => {
+  const vivos = pagos
+    .filter(p => p && p.anulado !== true && num(p.anticipoPrima?.pendiente) > 0)
+    .map(p => ({ id: p.id, empleadoId: p.empleadoId, semestre: semestreDePagoPrima(p),
+                 fecha: p.fecha || '', pendiente: num(p.anticipoPrima.pendiente) }))
+    .sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)));
+
+  return (empleadoId, periodo, valorPrima) => {
+    const sem = semestreDePeriodo(periodo);
+    let restante = Math.max(0, num(valorPrima));
+    const cruces = [];
+    for (const a of vivos) {
+      if (restante <= 0) break;
+      if (a.empleadoId !== empleadoId || a.semestre !== sem || a.pendiente <= 0) continue;
+      const valor = Math.min(a.pendiente, restante);
+      a.pendiente -= valor;
+      restante -= valor;
+      cruces.push({ pagoId: a.id, periodo, valor });
+    }
+    return { aplicar: num(valorPrima) - restante, cruces };
+  };
+};
+
 module.exports = {
   CONCEPTOS,
   ETIQUETAS,
@@ -621,4 +696,10 @@ module.exports = {
   planificarAplicacionMultiple,
   mezclarAplicado,
   estaSaldada,
+  // ✅ PRIMA-LEGAL-001
+  semestreDePeriodo,
+  rangoSemestre,
+  semestreDePagoPrima,
+  primaCausadaEnSemestre,
+  crearCruzadorAnticipos,
 };

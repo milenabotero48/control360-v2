@@ -534,6 +534,44 @@ check('liquidarNomina: informa horasMes = 210', liqHoras.horasExtras.horasMes, 2
 // ═════════════════════════════════════════════════════════════════════════════
 // RESULTADOS
 // ═════════════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
+seccion('PRIMA-LEGAL-001 · prima del semestre por ley, no por saldo provisionado');
+{
+  const minimo = { id: 'pm', nombre: 'Mínimo', salario: 1750905, fechaInicio: '2025-03-01', tipoContrato: 'indefinido' };
+  const p2 = N.calcularPrimaSemestre(minimo, { anio: 2026, semestre: 2 });
+  check('mínimo 2026, jul–dic completo → $1.000.000', p2.valor, 1000000);
+  check('base = salario + auxilio = $2.000.000', p2.base, 2000000);
+  check('180 días', p2.dias, 180);
+  const nuevo = { ...minimo, id: 'pn', fechaInicio: '2026-09-16' };
+  check('ingresó el 16-sep → 105 días', N.calcularPrimaSemestre(nuevo, { anio: 2026, semestre: 2 }).dias, 105);
+  const sinAux = { ...minimo, id: 'ps', auxilioTransporteManual: 0 };
+  check('auxilio forzado en 0 → $875.453', N.calcularPrimaSemestre(sinAux, { anio: 2026, semestre: 2 }).valor, 875453, 1);
+  const prest = { ...minimo, id: 'pp', tipoContrato: 'prestacion_servicios' };
+  check('prestación de servicios no aplica', N.calcularPrimaSemestre(prest, { anio: 2026, semestre: 2 }).aplica, false);
+
+  // Provisiones jul–nov (5 meses de 166.667) y diciembre sin causar
+  const provs = ['07', '08', '09', '10', '11'].map(m => ({
+    id: `pv${m}`, empleadoId: 'pm', periodo: `2026-${m}`, prestaciones: { prima: { valor: 166667 } }, aplicado: {}
+  }));
+  provs.push({ id: 'pvjun', empleadoId: 'pm', periodo: '2026-06', prestaciones: { prima: { valor: 166667 } }, aplicado: {} });
+  check('causado del semestre 2 ignora junio', PL.primaCausadaEnSemestre(provs, 'pm', '2026-2'), 833335);
+  const plan = PL.planificarAplicacion(provs, 'prima', 1000000, { empleadoId: 'pm', periodoDesde: '2026-07', periodoHasta: '2026-12' });
+  check('pagar $1.000.000 descarga solo jul–nov', plan.aplicado, 833335);
+  check('lo no causado (diciembre) queda como sobrante', plan.sobrante, 166665);
+  check('junio no se toca', plan.aplicaciones.some(a => a.periodo === '2026-06'), false);
+
+  const cruzar = PL.crearCruzadorAnticipos([{ id: 'pg1', empleadoId: 'pm', fecha: '2026-12-18', semestrePrima: '2026-2', anticipoPrima: { pendiente: 166665 } }]);
+  const c1 = cruzar('pm', '2026-12', 166667);
+  check('al causar diciembre se cruza el anticipo', c1.aplicar, 166665);
+  check('el anticipo no se vuelve a cruzar', cruzar('pm', '2026-12', 166667).aplicar, 0);
+  check('anticipo de otro semestre no cruza', PL.crearCruzadorAnticipos([{ id: 'x', empleadoId: 'pm', fecha: '2026-06-28', anticipoPrima: { pendiente: 5000 } }])('pm', '2026-12', 166667).aplicar, 0);
+
+  const liq = N.liquidarContrato(minimo, { fechaRetiro: '2026-12-28', motivo: 'renuncia', primaPagadaSemestre: 1000000 });
+  check('retiro 28-dic con prima ya pagada → prima en liquidación = 0', liq.prestaciones.prima.valor, 0);
+  const liq2 = N.liquidarContrato(minimo, { fechaRetiro: '2026-12-28', motivo: 'renuncia' });
+  check('sin pago previo la liquidación no cambia', liq2.prestaciones.prima.valor, Math.round(2000000 * 178 / 360));
+}
+
 console.log('\n══════════════════════════════════════════════════════════════');
 console.log('  PRUEBAS · Liquidación de contrato y pasivo laboral');
 console.log('══════════════════════════════════════════════════════════════\n');

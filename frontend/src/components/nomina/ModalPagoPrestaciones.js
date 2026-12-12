@@ -14,13 +14,26 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { S, Aviso, CampoPin, api, fmt, hoyISO, errorDe, COLOR_CONCEPTO } from './nominaUI';
+import { imprimirComprobantePagoPrestacion } from './comprobantePagoPrestacion'; // ✅ PRIMA-LEGAL-001
 
-const ModalPagoPrestaciones = ({ catalogos, saldo, empleados = [], cajas = [], empresas = [], conceptoInicial, onListo, onCerrar }) => {
+// ✅ PRIMA-LEGAL-001: semestre de la prima ('2026-2') según la fecha
+const semestreDe = (iso) => `${String(iso).slice(0, 4)}-${Number(String(iso).slice(5, 7)) <= 6 ? 1 : 2}`;
+const etiquetaSemestre = (clave) => {
+  const [a, s] = String(clave).split('-');
+  return `${s === '1' ? 'Ene – jun' : 'Jul – dic'} ${a}`;
+};
+const anteriorDe = (clave) => {
+  const [a, s] = String(clave).split('-').map(Number);
+  return s === 2 ? `${a}-1` : `${a - 1}-2`;
+};
+
+const ModalPagoPrestaciones = ({ catalogos, saldo, empleados = [], cajas = [], empresas = [], conceptoInicial,
+  empleadoInicial, montoInicial, semestreInicial, onListo, onCerrar }) => {
   const [form, setForm] = useState({
     concepto: conceptoInicial || 'cesantias',
     tipoPago: '',
-    monto: '',
-    empleadoId: '',
+    monto: montoInicial ? String(Math.round(montoInicial)) : '',
+    empleadoId: empleadoInicial || '',
     cajaId: '',
     formaPago: '',
     empresaId: empresas[0]?.id || '',
@@ -28,7 +41,10 @@ const ModalPagoPrestaciones = ({ catalogos, saldo, empleados = [], cajas = [], e
     beneficiario: '',
     notas: '',
     pin: '',
+    semestrePrima: semestreInicial || semestreDe(hoyISO()), // ✅ PRIMA-LEGAL-001
   });
+  const [primaEmp, setPrimaEmp] = useState(null);   // ✅ PRIMA-LEGAL-001: prima legal del trabajador elegido
+  const [resultado, setResultado] = useState(null); // ✅ PRIMA-LEGAL-001: pago registrado → imprimir
   const [preview, setPreview] = useState(null);
   const [cargandoPreview, setCargandoPreview] = useState(false);
   const [guardando, setGuardando] = useState(false);
@@ -46,6 +62,18 @@ const ModalPagoPrestaciones = ({ catalogos, saldo, empleados = [], cajas = [], e
     ? (saldo?.porEmpleado || []).find(e => e.empleadoId === form.empleadoId)?.saldo?.[form.concepto] || 0
     : saldo?.porConcepto?.[form.concepto] || 0;
 
+  const esPrima = form.concepto === 'prima';
+
+  // ✅ PRIMA-LEGAL-001: la prima se sugiere por lo que exige la ley, no por el saldo
+  useEffect(() => {
+    if (!esPrima || !form.empleadoId) { setPrimaEmp(null); return undefined; }
+    let vivo = true;
+    api.get('/prestaciones/prima', { params: { semestre: form.semestrePrima } })
+      .then(r => { if (vivo) setPrimaEmp((r.data.empleados || []).find(e => e.empleadoId === form.empleadoId) || { sinDatos: true }); })
+      .catch(() => { if (vivo) setPrimaEmp(null); });
+    return () => { vivo = false; };
+  }, [esPrima, form.empleadoId, form.semestrePrima]);
+
   // Si el tipo de pago actual deja de ser válido al cambiar de concepto, se limpia
   useEffect(() => {
     if (form.tipoPago && !tiposValidos.some(t => t.id === form.tipoPago)) set('tipoPago', '');
@@ -56,15 +84,17 @@ const ModalPagoPrestaciones = ({ catalogos, saldo, empleados = [], cajas = [], e
   const pedirPreview = useCallback(async () => {
     const monto = Number(form.monto) || 0;
     if (monto <= 0) { setPreview(null); return; }
+    if (form.concepto === 'prima' && !form.empleadoId) { setPreview(null); return; } // ✅ PRIMA-LEGAL-001
     setCargandoPreview(true);
     try {
       const r = await api.post('/prestaciones/pagar/preview', {
         concepto: form.concepto, monto, empleadoId: form.empleadoId || undefined,
+        semestrePrima: form.semestrePrima, fecha: form.fecha, // ✅ PRIMA-LEGAL-001
       });
       setPreview(r.data);
     } catch (e) { setPreview(null); setError(errorDe(e, 'No se pudo calcular la aplicación del pago')); }
     setCargandoPreview(false);
-  }, [form.concepto, form.monto, form.empleadoId]);
+  }, [form.concepto, form.monto, form.empleadoId, form.semestrePrima, form.fecha]);
 
   // Debounce: el usuario está digitando el monto, no hay que pegarle al backend
   // en cada tecla.
@@ -76,6 +106,7 @@ const ModalPagoPrestaciones = ({ catalogos, saldo, empleados = [], cajas = [], e
   const guardar = async () => {
     setError('');
     if (!form.tipoPago) return setError('Elegí el tipo de pago');
+    if (esPrima && !form.empleadoId) return setError('Elegí el trabajador: la prima se paga y se firma por trabajador'); // ✅ PRIMA-LEGAL-001
     if ((Number(form.monto) || 0) <= 0) return setError('El monto debe ser mayor a cero');
     if (!form.cajaId) return setError('Indicá desde qué caja o banco sale el pago');
     if (form.pin.length !== 4) return setError('El PIN debe tener 4 dígitos');
@@ -86,12 +117,54 @@ const ModalPagoPrestaciones = ({ catalogos, saldo, empleados = [], cajas = [], e
         ...form, monto: Number(form.monto),
         empleadoId: form.empleadoId || undefined,
       });
-      onListo(r.data);
+      setResultado(r.data); // ✅ PRIMA-LEGAL-001: antes de cerrar, ofrecer el comprobante
     } catch (e) { setError(errorDe(e, 'No se pudo registrar el pago')); }
     setGuardando(false);
   };
 
   const color = COLOR_CONCEPTO[form.concepto] || '#7c3aed';
+
+  // ✅ PRIMA-LEGAL-001: imprimir el comprobante del pago recién registrado
+  const [imprimiendo, setImprimiendo] = useState(false);
+  const imprimir = async () => {
+    setImprimiendo(true); setError('');
+    try {
+      const r = await api.get('/prestaciones/pagos');
+      const pago = (r.data.pagos || []).find(p => p.egresoId === resultado.egresoId);
+      if (!pago) setError('El pago quedó registrado, pero no lo encontré para imprimir. Buscalo en "Pagos registrados".');
+      else imprimirComprobantePagoPrestacion({ pago });
+    } catch (e) { setError(errorDe(e, 'No se pudo cargar el comprobante')); }
+    setImprimiendo(false);
+  };
+
+  if (resultado) {
+    return (
+      <div style={S.overlay}>
+        <div style={S.modal(520)}>
+          <div style={S.modalHeader}>
+            <div>
+              <h3 style={S.modalTitle}>Pago registrado · {resultado.numero}</h3>
+              <p style={S.cardSub}>{resultado.mensaje}</p>
+            </div>
+            <button onClick={() => onListo(resultado)} style={S.closeBtn}>×</button>
+          </div>
+          <div style={S.modalBody}>
+            <Aviso nivel="info">
+              Imprimí el comprobante en dos copias: una firmada por el trabajador queda en la empresa como prueba de pago.
+              Lo podés volver a imprimir cuando quieras desde "Pagos registrados".
+            </Aviso>
+            {error && <Aviso nivel="grave" style={{ marginTop: 10 }}>{error}</Aviso>}
+            <div style={S.modalFooter}>
+              <button onClick={() => onListo(resultado)} style={S.btnSecondary}>Listo</button>
+              <button onClick={imprimir} disabled={imprimiendo} style={{ ...S.btnPago, opacity: imprimiendo ? 0.6 : 1 }}>
+                {imprimiendo ? 'Abriendo…' : '🖨️ Imprimir comprobante'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div style={S.overlay} onClick={e => e.target === e.currentTarget && onCerrar()}>
@@ -151,25 +224,62 @@ const ModalPagoPrestaciones = ({ catalogos, saldo, empleados = [], cajas = [], e
           {/* ── Empleado y monto ─────────────────────────────────────────── */}
           <div style={S.row2}>
             <div style={S.field}>
-              <label style={S.label}>Empleado</label>
+              <label style={S.label}>Empleado{esPrima ? ' *' : ''}</label>
               <select style={S.input} value={form.empleadoId} onChange={e => set('empleadoId', e.target.value)}>
-                <option value="">Todos (pago consolidado)</option>
+                <option value="">{esPrima ? 'Seleccioná el trabajador…' : 'Todos (pago consolidado)'}</option>
                 {empleados.map(e => <option key={e.id} value={e.id}>{e.nombre}</option>)}
               </select>
               <span style={{ fontSize: 11, color: '#94a3b8' }}>
-                Dejalo en "Todos" para una consignación global al fondo.
+                {esPrima ? 'La prima se paga y se firma por trabajador.' : 'Dejalo en "Todos" para una consignación global al fondo.'}
               </span>
             </div>
             <div style={S.field}>
               <label style={S.label}>Monto pagado *</label>
               <input type="number" min="0" step="1" style={S.input}
                 value={form.monto} onChange={e => set('monto', e.target.value)} placeholder="0" />
-              <button type="button" onClick={() => set('monto', String(Math.round(saldoConcepto)))}
-                style={{ ...S.btnMini, marginTop: 4, alignSelf: 'flex-start' }}>
-                Usar el saldo completo · {fmt(saldoConcepto)}
-              </button>
+              {esPrima ? (
+                primaEmp && !primaEmp.sinDatos && (
+                  <button type="button" onClick={() => set('monto', String(Math.round(primaEmp.pendiente)))}
+                    style={{ ...S.btnMini, marginTop: 4, alignSelf: 'flex-start' }}>
+                    Usar lo que falta por pagar · {fmt(primaEmp.pendiente)}
+                  </button>
+                )
+              ) : (
+                <button type="button" onClick={() => set('monto', String(Math.round(saldoConcepto)))}
+                  style={{ ...S.btnMini, marginTop: 4, alignSelf: 'flex-start' }}>
+                  Usar el saldo completo · {fmt(saldoConcepto)}
+                </button>
+              )}
             </div>
           </div>
+
+          {/* ── ✅ PRIMA-LEGAL-001: semestre y prima legal ───────────────────── */}
+          {esPrima && (
+            <div style={{ ...S.card, background: '#f0fdf4', border: '1px solid #bbf7d0', padding: '13px 16px', marginBottom: 14 }}>
+              <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 }}>
+                <span style={{ fontSize: 12, fontWeight: 800, color: '#166534' }}>Semestre:</span>
+                {[semestreDe(hoyISO()), anteriorDe(semestreDe(hoyISO()))].map(o => (
+                  <button key={o} type="button" onClick={() => set('semestrePrima', o)} style={{
+                    padding: '5px 11px', borderRadius: 16, fontSize: 11.5, fontWeight: 700, cursor: 'pointer',
+                    border: form.semestrePrima === o ? '2px solid #16a34a' : '2px solid #d1fae5',
+                    background: form.semestrePrima === o ? '#16a34a' : '#fff', color: form.semestrePrima === o ? '#fff' : '#166534',
+                  }}>{etiquetaSemestre(o)}</button>
+                ))}
+              </div>
+              {!form.empleadoId && <div style={{ fontSize: 12, color: '#166534' }}>Elegí el trabajador para ver su prima legal.</div>}
+              {primaEmp?.sinDatos && <div style={{ fontSize: 12, color: '#b91c1c' }}>Este trabajador no tiene prima en ese semestre (revisá su fecha de ingreso o tipo de contrato).</div>}
+              {primaEmp && !primaEmp.sinDatos && (
+                <div style={{ fontSize: 12.5, color: '#14532d', lineHeight: 1.6 }}>
+                  {primaEmp.legal.dias} días · base {fmt(primaEmp.legal.base)} (salario {fmt(primaEmp.legal.salarioBase)} + auxilio {fmt(primaEmp.legal.auxilio)})
+                  <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', marginTop: 6 }}>
+                    <span>Prima legal <strong>{fmt(primaEmp.legal.valor)}</strong></span>
+                    <span>Ya pagado <strong>{fmt(primaEmp.pagado)}</strong></span>
+                    <span>Falta <strong style={{ color: primaEmp.pendiente > 0 ? '#dc2626' : '#16a34a' }}>{fmt(primaEmp.pendiente)}</strong></span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* ── Preview de aplicación ────────────────────────────────────── */}
           {cargandoPreview && (
@@ -190,6 +300,12 @@ const ModalPagoPrestaciones = ({ catalogos, saldo, empleados = [], cajas = [], e
                   <div style={{ fontSize: 10.5, color: '#64748b', fontWeight: 700, textTransform: 'uppercase' }}>Descarga pasivo</div>
                   <div style={{ fontSize: 16, fontWeight: 800, color }}>{fmt(preview.aplicado)}</div>
                 </div>
+                {preview.anticipoPrima > 0 && (
+                  <div>
+                    <div style={{ fontSize: 10.5, color: '#64748b', fontWeight: 700, textTransform: 'uppercase' }}>Prima pagada por anticipado</div>
+                    <div style={{ fontSize: 16, fontWeight: 800, color: '#1d4ed8' }}>{fmt(preview.anticipoPrima)}</div>
+                  </div>
+                )}
                 {preview.sobrante > 0 && (
                   <div>
                     <div style={{ fontSize: 10.5, color: '#64748b', fontWeight: 700, textTransform: 'uppercase' }}>Va a gasto</div>

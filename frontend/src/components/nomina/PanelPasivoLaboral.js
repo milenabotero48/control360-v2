@@ -22,6 +22,9 @@ import ModalRetroactivas from './ModalRetroactivas';
 import ModalPagoPILA from './ModalPagoPILA';
 import ModalPrepararPeriodoPILA from './ModalPrepararPeriodoPILA';
 import ModalPagosPILA from './ModalPagosPILA';
+// ✅ PRIMA-LEGAL-001: prima legal por semestre y pagos con comprobante imprimible
+import ModalPrimaSemestre from './ModalPrimaSemestre';
+import ModalPagosPrestaciones from './ModalPagosPrestaciones';
 import { nombrePeriodo, EstadoPila } from './pilaUI';
 // ✅ NOMINA-ACTA-REIMPRESION-001: el acta se puede volver a imprimir cuando
 // haga falta — copia para el trabajador, para el contador, o si se perdió.
@@ -130,8 +133,8 @@ const PanelPasivoLaboral = ({ empleados = [], cajas = [], empresas = [], onCambi
               )}
               {a.tipo === 'obligacion_laboral' && (
                 <div style={{ marginTop: 8 }}>
-                  <button style={S.btnMini} onClick={() => setModal({ tipo: 'pago', concepto: a.concepto })}>
-                    Registrar el pago
+                  <button style={S.btnMini} onClick={() => setModal(a.concepto === 'prima' ? { tipo: 'primaSemestre' } : { tipo: 'pago', concepto: a.concepto })}>
+                    {a.concepto === 'prima' ? 'Pagar prima del semestre' : 'Registrar el pago'}
                   </button>
                 </div>
               )}
@@ -158,14 +161,34 @@ const PanelPasivoLaboral = ({ empleados = [], cajas = [], empresas = [], onCambi
             Es plata que ya es del trabajador aunque todavía esté en tu cuenta.
           </div>
         </div>
-        <button onClick={() => setModal({ tipo: 'pago' })}
-          style={{
-            padding: '12px 22px', background: 'rgba(255,255,255,0.18)', color: '#fff',
-            border: '1.5px solid rgba(255,255,255,0.35)', borderRadius: 10,
-            fontSize: 13.5, fontWeight: 700, cursor: 'pointer',
-          }}>
-          Registrar un pago
-        </button>
+        {/* ✅ PRIMA-LEGAL-001: prima por ley y pagos registrados (imprimir / corregir) */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'stretch' }}>
+          <button onClick={() => setModal({ tipo: 'primaSemestre' })}
+            style={{
+              padding: '12px 22px', background: '#fff', color: '#15803d',
+              border: 'none', borderRadius: 10, fontSize: 13.5, fontWeight: 800, cursor: 'pointer',
+            }}>
+            Pagar prima del semestre
+          </button>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button onClick={() => setModal({ tipo: 'pago' })}
+              style={{
+                flex: 1, padding: '10px 16px', background: 'rgba(255,255,255,0.18)', color: '#fff',
+                border: '1.5px solid rgba(255,255,255,0.35)', borderRadius: 10,
+                fontSize: 12.5, fontWeight: 700, cursor: 'pointer',
+              }}>
+              Registrar un pago
+            </button>
+            <button onClick={() => setModal({ tipo: 'pagosPrest' })}
+              style={{
+                flex: 1, padding: '10px 16px', background: 'rgba(255,255,255,0.18)', color: '#fff',
+                border: '1.5px solid rgba(255,255,255,0.35)', borderRadius: 10,
+                fontSize: 12.5, fontWeight: 700, cursor: 'pointer',
+              }}>
+              Pagos registrados
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* ── 3 · POR CONCEPTO ────────────────────────────────────────────── */}
@@ -184,7 +207,7 @@ const PanelPasivoLaboral = ({ empleados = [], cajas = [], empresas = [], onCambi
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 9 }}>
                 <span style={{ fontSize: 10.5, color: '#94a3b8' }}>{pct}% pagado</span>
                 {c.saldo > 0 && (
-                  <button style={S.btnMini} onClick={() => setModal({ tipo: 'pago', concepto: c.clave })}>Pagar</button>
+                  <button style={S.btnMini} onClick={() => setModal(c.clave === 'prima' ? { tipo: 'primaSemestre' } : { tipo: 'pago', concepto: c.clave })}>Pagar</button>
                 )}
               </div>
             </div>
@@ -526,7 +549,19 @@ const PanelPasivoLaboral = ({ empleados = [], cajas = [], empresas = [], onCambi
         <ModalPagoPrestaciones
           catalogos={catalogos} saldo={saldo} empleados={empleadosActivos}
           cajas={cajas} empresas={empresas} conceptoInicial={modal.concepto}
+          empleadoInicial={modal.empleadoId} montoInicial={modal.monto} semestreInicial={modal.semestrePrima}
           onListo={(r) => tras(r.mensaje)} onCerrar={() => setModal(null)} />
+      )}
+      {/* ✅ PRIMA-LEGAL-001 */}
+      {modal?.tipo === 'primaSemestre' && (
+        <ModalPrimaSemestre
+          onPagar={(d) => setModal({ tipo: 'pago', concepto: 'prima', ...d })}
+          onCerrar={() => setModal(null)} />
+      )}
+      {modal?.tipo === 'pagosPrest' && (
+        <ModalPagosPrestaciones
+          onListo={(r) => tras(r.mensaje)} onCerrar={() => setModal(null)}
+          onCorregir={(d) => { cargar(); setModal(d.concepto === 'prima' ? { tipo: 'primaSemestre' } : { tipo: 'pago', ...d }); }} />
       )}
       {modal?.tipo === 'liquidar' && modal.empleado && (
         <ModalLiquidacion

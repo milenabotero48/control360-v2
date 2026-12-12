@@ -193,4 +193,52 @@ router.post('/superadmin/:adminId/pagado', soloSuperAdmin, async (req, res) => {
   }
 });
 
+// ─── ✅ LAU-REPORTE-001: lo que Lau no encontró o le reportaron como falla ──
+// GET  /api/lau/reportes-superadmin?estado=nuevo|resuelto|descartado|todos
+// POST /api/lau/reportes-superadmin/:id   { estado, nota }
+router.get('/reportes-superadmin', soloSuperAdmin, async (req, res) => {
+  try {
+    const estado = String(req.query.estado || 'nuevo');
+    let q = db.collection('lau_reportes');
+    if (estado !== 'todos') q = q.where('estado', '==', estado);
+    const snap = await q.limit(300).get();
+    const ids = new Set();
+    const lista = snap.docs.map(d => { ids.add(d.data().adminId); return { id: d.id, ...d.data() }; });
+    // Nombre del suscriptor para que el panel no muestre solo el id
+    const nombres = {};
+    await Promise.all([...ids].filter(Boolean).slice(0, 60).map(async (a) => {
+      try {
+        const u = await db.collection('users').doc(a).get();
+        nombres[a] = u.exists ? (u.data().empresa || u.data().nombre || u.data().email || a) : a;
+      } catch (e) { nombres[a] = a; }
+    }));
+    lista.forEach(r => { r.suscriptor = nombres[r.adminId] || r.adminId; });
+    lista.sort((a, b) => String(b.ultimaVez || '').localeCompare(String(a.ultimaVez || '')));
+    res.json({ reportes: lista });
+  } catch (e) {
+    console.error('[LAU-REPORTE-001] listar:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+router.post('/reportes-superadmin/:id', soloSuperAdmin, async (req, res) => {
+  try {
+    const estado = String(req.body?.estado || '');
+    if (!['nuevo', 'resuelto', 'descartado'].includes(estado)) return res.status(400).json({ error: 'Estado inválido' });
+    const ref = db.collection('lau_reportes').doc(req.params.id);
+    const d = await ref.get();
+    if (!d.exists) return res.status(404).json({ error: 'Reporte no encontrado' });
+    await ref.update({
+      estado,
+      nota: String(req.body?.nota || '').slice(0, 500),
+      cerradoPor: estado === 'nuevo' ? null : (req.user?.email || ''),
+      cerradoEn: estado === 'nuevo' ? null : new Date().toISOString(),
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('[LAU-REPORTE-001] actualizar:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 module.exports = router;

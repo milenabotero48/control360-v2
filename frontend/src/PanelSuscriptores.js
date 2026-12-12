@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 import LauPlanSuscriptor from './components/lau/LauPlanSuscriptor'; // ✅ LAU-DEMO-001
+import LauReportes from './components/lau/LauReportes'; // ✅ LAU-REPORTE-001
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PANEL MAESTRO DE SUSCRIPTORES — solo super-admin (Milena)
@@ -98,6 +99,7 @@ const PanelSuscriptores = () => {
   // Modal de módulos
   const [editMods, setEditMods] = useState(null);
   const [lauPlan, setLauPlan] = useState(null); // ✅ LAU-DEMO-001
+  const [verReportesLau, setVerReportesLau] = useState(false); // ✅ LAU-REPORTE-001
   const [modsSel, setModsSel] = useState([]);
 
   // ✅ LUCY-MINUTOS-001: tope de minutos de Lucy por suscriptor
@@ -447,8 +449,14 @@ const PanelSuscriptores = () => {
   // ─── Render principal ──────────────────────────────────────────────────────
   return (
     <div style={st.page}>
-      <h1 style={st.h1}>Panel de Suscriptores</h1>
-      <p style={st.sub}>Administra planes, vencimientos y módulos de cada suscriptor de Control360.</p>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
+        <div>
+          <h1 style={st.h1}>Panel de Suscriptores</h1>
+          <p style={st.sub}>Administra planes, vencimientos y módulos de cada suscriptor de Control360.</p>
+        </div>
+        {/* ✅ LAU-REPORTE-001: lo que Lau no encontró o le reportaron como falla */}
+        <button style={st.btnGhost} onClick={() => setVerReportesLau(true)}>🛠️ Reportes de Lau</button>
+      </div>
 
       {error && <div style={st.alertErr}>{error}</div>}
       {exito && <div style={st.alertOk}>✓ {exito}</div>}
@@ -884,6 +892,7 @@ const PanelSuscriptores = () => {
 
       {/* ✅ LAU-DEMO-001 */}
       {lauPlan && <LauPlanSuscriptor suscriptor={lauPlan} onCerrar={() => setLauPlan(null)} />}
+      {verReportesLau && <LauReportes onCerrar={() => setVerReportesLau(false)} />}
 
       {/* ─── MODAL: MÓDULOS ─── */}
       {editMods && (

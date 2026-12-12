@@ -1176,7 +1176,12 @@ function liquidarContrato(empleado, datos = {}) {
     // Intereses: 12% anual sobre las cesantías, proporcional al tiempo
     const intereses = Math.round(cesantias * diasCesantias * 0.12 / 360);
     // Prima: salario base + auxilio, proporcional al semestre
-    const prima = Math.round(basePri * diasPrima / 360);
+    // ✅ PRIMA-LEGAL-001: si la prima de este semestre ya se le pagó (por
+    // ejemplo el 20 de diciembre y se retira el 28), no se le vuelve a pagar.
+    // La ruta manda lo pagado en `datos.primaPagadaSemestre`.
+    const primaCausada = Math.round(basePri * diasPrima / 360);
+    const primaYaPagada = Math.min(primaCausada, Math.max(0, Number(datos.primaPagadaSemestre) || 0));
+    const prima = primaCausada - primaYaPagada;
     // Vacaciones: SIN auxilio, 15 días hábiles por año → días/720
     const vacaciones = diasVacaciones !== null
       ? Math.round(baseVac * diasVacaciones / 720)
@@ -1217,6 +1222,18 @@ function liquidarContrato(empleado, datos = {}) {
       }
     };
     r.totalPrestaciones = cesantias + intereses + prima + vacaciones;
+
+    // ✅ PRIMA-LEGAL-001
+    if (primaYaPagada > 0) {
+      r.prestaciones.prima.primaCausada = primaCausada;
+      r.prestaciones.prima.primaYaPagada = primaYaPagada;
+      r.prestaciones.prima.explica += ` Ya se le pagaron ${Math.round(primaYaPagada).toLocaleString('es-CO')} de prima de este semestre: se descuentan.`;
+      r.avisos.push({
+        nivel: 'info',
+        texto: `La prima de este semestre suma ${Math.round(primaCausada).toLocaleString('es-CO')}, pero ya se le pagaron ` +
+               `${Math.round(primaYaPagada).toLocaleString('es-CO')} desde Pasivo laboral. En la liquidación solo va la diferencia.`
+      });
+    }
 
     // ✅ FIX NOMINA-PRIMA-SEMESTRE-001 — prima del semestre anterior
     if (primaSemestreAnterior > 0) {
@@ -1662,6 +1679,78 @@ function basesLiquidacion(empleado, fechaRetiro, opciones = {}) {
 }
 
 /**
+ * ✅ PRIMA-LEGAL-001
+ * Prima de servicios que la LEY exige pagar por un semestre (art. 306 CST).
+ *
+ * EL BUG QUE LA ORIGINÓ: la pantalla de pago proponía "el saldo provisionado".
+ * El 12 de diciembre diciembre todavía no está causado, así que a un
+ * trabajador de salario mínimo le proponía $833.333 (jul–nov) en vez de
+ * $1.000.000. La prima se debe completa el 20 de diciembre aunque el último
+ * mes no se haya causado todavía.
+ *
+ * Base: salario (promedio si varió en el semestre) + auxilio de transporte.
+ * Días: del 1-ene o 1-jul (o el ingreso) al 30-jun / 30-dic (o el retiro).
+ * No descuenta licencias no remuneradas: el sistema aún no las registra.
+ *
+ * @param {object} empleado
+ * @param {object} op { anio, semestre: 1|2, hastaISO? }
+ */
+function calcularPrimaSemestre(empleado, op = {}) {
+  const anio = Number(op.anio) || new Date().getFullYear();
+  const semestre = Number(op.semestre) === 1 ? 1 : 2;
+  const tipo = TIPOS_CONTRATO[empleado?.tipoContrato] || TIPOS_CONTRATO.indefinido;
+  const inicioSem = semestre === 1 ? `${anio}-01-01` : `${anio}-07-01`;
+  const finSem = semestre === 1 ? `${anio}-06-30` : `${anio}-12-30`;
+  const r = {
+    empleadoId: empleado?.id || null,
+    nombre: empleado?.nombre || '',
+    anio, semestre, clave: `${anio}-${semestre}`,
+    etiquetaSemestre: semestre === 1 ? `enero a junio de ${anio}` : `julio a diciembre de ${anio}`,
+    vence: semestre === 1 ? `${anio}-06-30` : `${anio}-12-20`,
+    aplica: true, motivoNoAplica: '',
+    desde: '', hasta: '', dias: 0,
+    salarioBase: 0, auxilio: 0, base: 0, metodoBase: 'ultimo_salario', fundamento: '',
+    valor: 0,
+  };
+  if (!tipo.generaPrestaciones) {
+    r.aplica = false;
+    r.motivoNoAplica = 'Este tipo de contrato no genera prima de servicios.';
+    return r;
+  }
+  const ini = String(empleado?.fechaInicio || '').slice(0, 10);
+  const fin = String(empleado?.fechaFin || '').slice(0, 10);
+  let hasta = String(op.hastaISO || '').slice(0, 10) || finSem;
+  if (hasta > finSem) hasta = finSem;
+  if (fin && fin < hasta) hasta = fin;
+  const desde = ini && ini > inicioSem ? ini : inicioSem;
+  r.desde = desde; r.hasta = hasta;
+  if (!ini || hasta < desde) {
+    r.aplica = false;
+    r.motivoNoAplica = !ini ? 'Falta la fecha de ingreso del empleado.' : 'No trabajó en este semestre.';
+    return r;
+  }
+  r.dias = dias360(desde, hasta);
+
+  const P = parametrosAnio(anio);
+  const salarioFinal = salarioEnFecha(empleado, hasta) || Number(empleado?.salario) || 0;
+  let auxilio = 0;
+  if (tipo.aplicaAuxilioTransporte) {
+    const tieneDerecho = salarioFinal <= P.smmlv * 2;
+    const forzado = empleado?.auxilioTransporteManual;
+    auxilio = (forzado !== undefined && forzado !== null && forzado !== '')
+      ? Number(forzado) : (tieneDerecho ? P.auxilioTransporte : 0);
+  }
+  const bases = basesLiquidacion(empleado, hasta);
+  r.salarioBase = Math.round(bases.prima.valor);
+  r.auxilio = Math.round(auxilio);
+  r.base = r.salarioBase + r.auxilio;
+  r.metodoBase = bases.prima.metodo;
+  r.fundamento = bases.prima.fundamento;
+  r.valor = Math.round(r.base * r.dias / 360);
+  return r;
+}
+
+/**
  * ✅ NOMINA-INTERESES-001
  * Días trabajados en el año hasta el cierre del mes indicado.
  * Los intereses a las cesantías dependen del acumulado del año, no del mes
@@ -1711,6 +1800,7 @@ module.exports = {
   promedioSalario,
   salarioVarioEnUltimos,
   basesLiquidacion,
+  calcularPrimaSemestre, // ✅ PRIMA-LEGAL-001
   mesCerrado,
   // ── NOMINA-LIQUIDACION-001 ──
   MOTIVOS_TERMINACION,

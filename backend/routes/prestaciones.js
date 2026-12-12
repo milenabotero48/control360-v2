@@ -47,6 +47,8 @@ const { db, admin } = require('../config/firebase');
 const { verificarPin } = require('./_autorizacion');
 const N = require('../services/nominaColombia');
 const PL = require('../services/pasivoLaboral');
+const AP = require('../services/anticipoPrima'); // ✅ PRIMA-LEGAL-001
+const { valorEnLetras } = require('../services/prestamosNomina'); // ✅ PRIMA-LEGAL-001: comprobante
 
 const resolverAdminId = (req) => req.adminId || req.user?.uid || req.user?.id || null;
 const num = (v) => Number(v) || 0;
@@ -202,6 +204,95 @@ const cargarEmpleado = async (empleadoId, adminId) => {
 };
 
 // ═════════════════════════════════════════════════════════════════════════════
+// ✅ PRIMA-LEGAL-001 — helpers de prima legal, pagos y empresa
+// ═════════════════════════════════════════════════════════════════════════════
+const cargarEmpresaPago = async (adminId, empresaId) => {
+  if (!empresaId) return { id: '', nombre: '', nit: '' };
+  try {
+    const doc = await db.collection('companies').doc(empresaId).get();
+    if (!doc.exists) return { id: empresaId, nombre: '', nit: '' };
+    const c = doc.data();
+    if ((c.user_id || c.userId) !== adminId) return { id: '', nombre: '', nit: '' };
+    return { id: doc.id, nombre: c.name || c.nombre || '', nit: c.nit || '' };
+  } catch (e) { return { id: empresaId, nombre: '', nit: '' }; }
+};
+
+const cargarPagosPrestaciones = async (adminId) => {
+  const snap = await db.collection('pagos_prestaciones').where('userId', '==', adminId).get();
+  return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+};
+
+/** Semestre pedido ('2026-2') o el de la fecha del pago. */
+const semestreSolicitado = (body, fechaISO) => {
+  const s = String(body?.semestrePrima || '').trim();
+  if (/^\d{4}-[12]$/.test(s)) return s;
+  return PL.semestreDePeriodo(String(fechaISO || hoyCO()).slice(0, 7));
+};
+
+const esPagoPrimaVivo = (p) => p.concepto === 'prima' && p.anulado !== true;
+
+/** Lo ya pagado de prima a un empleado en un semestre (sin anulados). */
+const primaPagadaEnSemestre = (pagos, empleadoId, clave) => pagos
+  .filter(esPagoPrimaVivo)
+  .filter(p => p.empleadoId === empleadoId && PL.semestreDePagoPrima(p) === clave)
+  .reduce((a, p) => a + num(p.monto), 0);
+
+const anticipoVivoEnSemestre = (pagos, empleadoId, clave) => pagos
+  .filter(esPagoPrimaVivo)
+  .filter(p => p.empleadoId === empleadoId && PL.semestreDePagoPrima(p) === clave)
+  .reduce((a, p) => a + num(p.anticipoPrima?.pendiente), 0);
+
+/** Para la liquidación: prima de este semestre que ya se le pagó. */
+const primaPagadaDe = async (adminId, empleadoId, fechaRetiroISO) => {
+  try {
+    const pagos = await cargarPagosPrestaciones(adminId);
+    return primaPagadaEnSemestre(pagos, empleadoId,
+      PL.semestreDePeriodo(String(fechaRetiroISO || hoyCO()).slice(0, 7)));
+  } catch (e) { return 0; }
+};
+
+/**
+ * Plan de un pago de prima: valor legal, lo ya pagado, contra qué meses del
+ * semestre se descarga, y cómo se reparte lo que excede lo provisionado:
+ *   · anticipo → días del semestre aún no causados (se cruza al causar)
+ *   · gasto    → lo que sobra después de eso (se provisionó de menos o se pagó de más)
+ */
+const planPagoPrima = ({ provisiones, pagos, empleado, monto, clave }) => {
+  const r = PL.rangoSemestre(clave);
+  const legal = N.calcularPrimaSemestre(empleado, { anio: r.anio, semestre: r.semestre });
+  const pagadoAntes = primaPagadaEnSemestre(pagos, empleado.id, r.clave);
+  const pendienteLegal = Math.max(0, legal.valor - pagadoAntes);
+  const plan = PL.planificarAplicacion(provisiones, 'prima', num(monto), {
+    empleadoId: empleado.id, periodoDesde: r.periodoDesde, periodoHasta: r.periodoHasta
+  });
+  const causado = PL.primaCausadaEnSemestre(provisiones, empleado.id, r.clave);
+  const anticiposVivos = anticipoVivoEnSemestre(pagos, empleado.id, r.clave);
+  const porCausar = Math.max(0, legal.valor - causado - anticiposVivos);
+  const anticipo = Math.min(plan.sobrante, porCausar);
+  const gasto = Math.max(0, plan.sobrante - anticipo);
+
+  const avisos = [];
+  if (!legal.aplica) {
+    avisos.push({ nivel: 'grave', texto: `${legal.motivoNoAplica} Revisá la ficha del empleado antes de pagar.` });
+  }
+  if (num(monto) > pendienteLegal + 1) {
+    avisos.push({ nivel: 'grave', texto: `Estás pagando ${fmt(num(monto) - pendienteLegal)} más de lo que exige la ley para ${legal.etiquetaSemestre}. ` +
+      `La prima legal es ${fmt(legal.valor)} y ya se le pagaron ${fmt(pagadoAntes)}. Lo que sobre va a gasto.` });
+  } else if (num(monto) < pendienteLegal - 1) {
+    avisos.push({ nivel: 'media', texto: `Después de este pago quedan ${fmt(pendienteLegal - num(monto))} de prima por pagarle. ` +
+      `La prima de ${legal.etiquetaSemestre} vence el ${legal.vence}.` });
+  }
+  if (anticipo > 0) {
+    avisos.push({ nivel: 'info', texto: `${fmt(anticipo)} corresponden a días del semestre que todavía no se han causado. ` +
+      `Quedan como prima pagada por anticipado y se cruzan solos cuando causes ese mes. No es gasto hoy.` });
+  }
+  if (gasto > 0) {
+    avisos.push({ nivel: 'media', texto: `${fmt(gasto)} superan lo provisionado y lo que falta por causar: se registran como GASTO del período.` });
+  }
+  return { semestre: r, legal, pagadoAntes, pendienteLegal, causado, plan, anticipo, gasto, avisos };
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
 // GET /api/prestaciones/catalogos
 // ─────────────────────────────────────────────────────────────────────────────
 // Los tipos de pago y los motivos de terminación viven en el backend para que
@@ -265,6 +356,22 @@ router.post('/pagar/preview', async (req, res) => {
     if (num(monto) <= 0) return res.status(400).json({ error: 'El monto debe ser mayor a cero' });
 
     const provisiones = await cargarProvisiones(adminId);
+
+    // ✅ PRIMA-LEGAL-001: la prima se calcula contra lo que exige la ley, no contra el saldo
+    if (concepto === 'prima') {
+      if (!empleadoId) return res.status(400).json({ error: 'Elegí el empleado: la prima se paga y se firma por trabajador.' });
+      const re = await cargarEmpleado(empleadoId, adminId);
+      if (re.error) return res.status(re.status).json({ error: re.error });
+      const pagos = await cargarPagosPrestaciones(adminId);
+      const pp = planPagoPrima({ provisiones, pagos, empleado: re.empleado, monto: num(monto),
+        clave: semestreSolicitado(req.body, req.body.fecha) });
+      return res.json({
+        ...pp.plan, sobrante: pp.gasto, anticipoPrima: pp.anticipo, avisos: pp.avisos,
+        prima: { semestre: pp.semestre, legal: pp.legal, pagadoAntes: pp.pagadoAntes,
+                 pendienteLegal: pp.pendienteLegal, causado: pp.causado }
+      });
+    }
+
     const plan = PL.planificarAplicacion(provisiones, concepto, num(monto), { empleadoId });
 
     const avisos = [];
@@ -332,7 +439,22 @@ router.post('/pagar', async (req, res) => {
     }
 
     const provisiones = await cargarProvisiones(adminId);
-    const plan = PL.planificarAplicacion(provisiones, concepto, num(monto), { empleadoId });
+
+    // ✅ PRIMA-LEGAL-001: prima contra el valor legal del semestre, con anticipo
+    let primaInfo = null;
+    let plan;
+    if (concepto === 'prima') {
+      if (!empleado) return res.status(400).json({ error: 'Elegí el empleado: la prima se paga y se firma por trabajador.' });
+      const pagosPrev = await cargarPagosPrestaciones(adminId);
+      primaInfo = planPagoPrima({ provisiones, pagos: pagosPrev, empleado, monto: num(monto),
+        clave: semestreSolicitado(req.body, fecha) });
+      plan = primaInfo.plan;
+    } else {
+      plan = PL.planificarAplicacion(provisiones, concepto, num(monto), { empleadoId });
+    }
+    const gastoPeriodo = primaInfo ? primaInfo.gasto : plan.sobrante;
+    const anticipoPrima = primaInfo ? primaInfo.anticipo : 0;
+    const empresaPago = await cargarEmpresaPago(adminId, empresaId);
 
     const fechaPago = String(fecha || hoyCO()).slice(0, 10);
     const numero = await siguienteNumeroEgreso(adminId);
@@ -366,7 +488,7 @@ router.post('/pagar', async (req, res) => {
       empleadoId: empleado?.id || null,
       empleadoNombre: empleado?.nombre || null,
       // El excedente sobre lo provisionado SÍ es gasto del período
-      excedenteGasto: plan.sobrante,
+      excedenteGasto: gastoPeriodo,
       creadoPor: req.user.email,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
@@ -406,7 +528,7 @@ router.post('/pagar', async (req, res) => {
       beneficiario: nombreBeneficiario,
       monto: num(monto),
       aplicadoAProvision: plan.aplicado,
-      excedenteGasto: plan.sobrante,
+      excedenteGasto: gastoPeriodo,
       aplicaciones: plan.aplicaciones,
       fecha: fechaPago,
       periodo: fechaPago.slice(0, 7),
@@ -415,6 +537,24 @@ router.post('/pagar', async (req, res) => {
       notas: notas || '',
       anulado: false,
       naturaleza: 'descargue_pasivo',
+      // ✅ PRIMA-LEGAL-001: datos para el comprobante imprimible
+      empleadoDocumento: empleado?.documento || '',
+      empleadoTipoDocumento: empleado?.tipoDocumento || 'CC',
+      empleadoCargo: empleado?.cargo || '',
+      empresaNombre: empresaPago.nombre,
+      empresaNit: empresaPago.nit,
+      ...(primaInfo ? {
+        semestrePrima: primaInfo.semestre.clave,
+        detalleLegal: {
+          etiquetaSemestre: primaInfo.legal.etiquetaSemestre,
+          desde: primaInfo.legal.desde, hasta: primaInfo.legal.hasta, dias: primaInfo.legal.dias,
+          salarioBase: primaInfo.legal.salarioBase, auxilio: primaInfo.legal.auxilio, base: primaInfo.legal.base,
+          metodoBase: primaInfo.legal.metodoBase, fundamento: primaInfo.legal.fundamento,
+          valorLegal: primaInfo.legal.valor, pagadoAntes: primaInfo.pagadoAntes,
+          pendienteLegal: primaInfo.pendienteLegal,
+        },
+        anticipoPrima: { valor: anticipoPrima, pendiente: anticipoPrima, cruces: [] },
+      } : {}),
       creadoPor: req.user.email,
       createdAt: admin.firestore.FieldValue.serverTimestamp()
     });
@@ -445,11 +585,11 @@ router.post('/pagar', async (req, res) => {
       descripcion: `${tp.etiqueta} · ${etiquetaConcepto} por ${fmt(num(monto))}` +
                    (empleado ? ` · ${empleado.nombre}` : '') +
                    ` · descargó ${fmt(plan.aplicado)} del pasivo` +
-                   (plan.sobrante > 0 ? ` · ${fmt(plan.sobrante)} como gasto por defecto de provisión` : ''),
+                   (gastoPeriodo > 0 ? ` · ${fmt(gastoPeriodo)} como gasto por defecto de provisión` : ''),
       usuarioId: adminId, usuarioNombre: req.user.email, documento: numero,
       datos: {
         egresoId: egresoRef.id, pagoId: pagoRef.id, concepto, monto: num(monto),
-        aplicado: plan.aplicado, sobrante: plan.sobrante,
+        aplicado: plan.aplicado, sobrante: gastoPeriodo,
         provisionesAfectadas: Object.keys(porProvision).length
       }
     });
@@ -460,11 +600,15 @@ router.post('/pagar', async (req, res) => {
       egresoId: egresoRef.id,
       pagoId: pagoRef.id,
       aplicadoAProvision: plan.aplicado,
-      excedenteGasto: plan.sobrante,
+      excedenteGasto: gastoPeriodo,
       saldoDespues: plan.saldoDespues,
       provisionesAfectadas: Object.keys(porProvision).length,
-      mensaje: plan.sobrante > 0
-        ? `Pago registrado. ${fmt(plan.aplicado)} descargaron el pasivo y ${fmt(plan.sobrante)} quedaron como gasto del período (se había provisionado de menos).`
+      anticipoPrima,
+      mensaje: anticipoPrima > 0
+        ? `Pago registrado. ${fmt(plan.aplicado)} descargaron el pasivo y ${fmt(anticipoPrima)} quedaron como prima pagada por anticipado: se cruzan solos cuando causes el mes.` +
+          (gastoPeriodo > 0 ? ` ${fmt(gastoPeriodo)} fueron a gasto.` : '')
+        : gastoPeriodo > 0
+        ? `Pago registrado. ${fmt(plan.aplicado)} descargaron el pasivo y ${fmt(gastoPeriodo)} quedaron como gasto del período (se había provisionado de menos).`
         : `Pago registrado. Se descargaron ${fmt(plan.aplicado)} del pasivo de ${etiquetaConcepto}. No es gasto: ya se había causado mes a mes.`
     });
   } catch (e) {
@@ -487,7 +631,9 @@ router.post('/liquidacion/:empleadoId/preview', async (req, res) => {
 
     const anticipos = await cargarAnticipos(adminId, empleado);
     const salarioPend = diasSalarioPendiente(anticipos.comprobantes, empleado, req.body.fechaRetiro || hoyCO());
+    const primaPagadaSemestre = await primaPagadaDe(adminId, empleado.id, req.body.fechaRetiro || hoyCO()); // ✅ PRIMA-LEGAL-001
     const liq = N.liquidarContrato(empleado, {
+      primaPagadaSemestre,
       fechaRetiro: req.body.fechaRetiro || hoyCO(),
       motivo: req.body.motivo || 'sin_justa_causa',
       diasVacacionesPendientes: req.body.diasVacacionesPendientes,
@@ -604,7 +750,9 @@ router.post('/liquidacion/:empleadoId', async (req, res) => {
     const fechaRetiro = String(req.body.fechaRetiro || hoyCO()).slice(0, 10);
     const anticipos = await cargarAnticipos(adminId, empleado);
     const salarioPend = diasSalarioPendiente(anticipos.comprobantes, empleado, fechaRetiro);
+    const primaPagadaSemestre = await primaPagadaDe(adminId, empleado.id, fechaRetiro); // ✅ PRIMA-LEGAL-001
     const liq = N.liquidarContrato(empleado, {
+      primaPagadaSemestre,
       fechaRetiro,
       motivo: req.body.motivo || 'sin_justa_causa',
       diasVacacionesPendientes: req.body.diasVacacionesPendientes,
@@ -1202,6 +1350,7 @@ router.post('/retroactivas', async (req, res) => {
     const creadas = [];
     const omitidos = [];
     let totalPrestaciones = 0;
+    const cruzarAnticipo = await AP.prepararCruzador(adminId); // ✅ PRIMA-LEGAL-001
 
     for (const m of meses) {
       if (yaCausados.has(m.clave)) { omitidos.push({ periodo: m.clave, razon: 'Ya causada' }); continue; }
@@ -1224,6 +1373,9 @@ router.post('/retroactivas', async (req, res) => {
       if (!p.aplicaProvision) { omitidos.push({ periodo: m.clave, razon: p.motivoNoAplica }); continue; }
 
       const ref = db.collection('provisiones_prestaciones').doc();
+      // ✅ PRIMA-LEGAL-001
+      const cruce = AP.cruzarEnBatch(batch, cruzarAnticipo, ref, empleado.id, m.clave,
+        num(p.prestaciones?.prima?.valor));
       batch.set(ref, {
         userId: adminId,
         empleadoId: empleado.id,
@@ -1245,7 +1397,8 @@ router.post('/retroactivas', async (req, res) => {
         costoTotalEmpleador: p.costoTotalEmpleador,
         naturaleza: 'pasivo',
         tipoERI: 'gasto_personal',
-        aplicado: { cesantias: 0, interesesCesantias: 0, prima: 0, vacaciones: 0 },
+        aplicado: { cesantias: 0, interesesCesantias: 0, prima: cruce.aplicadoPrima, vacaciones: 0 },
+        cruceAnticipoPrima: cruce.cruceAnticipoPrima, // ✅ PRIMA-LEGAL-001
         causaSeguridadSocial: causarSeguridadSocial,
         aplicadoSeguridadSocial: 0,
         pagada: false,
@@ -1777,6 +1930,215 @@ router.post('/pila/pagos/:egresoId/anular', async (req, res) => {
 });
 
 // ═════════════════════════════════════════════════════════════════════════════
+// ✅ PRIMA-LEGAL-001 · GET /api/prestaciones/prima?semestre=2026-2
+// ─────────────────────────────────────────────────────────────────────────────
+// La prima que exige la ley a cada trabajador activo en el semestre, lo
+// provisionado, lo ya pagado y lo que falta. Es lo que alimenta "Pagar prima
+// del semestre": el valor sugerido sale de aquí, no del saldo provisionado.
+// ═════════════════════════════════════════════════════════════════════════════
+router.get('/prima', async (req, res) => {
+  try {
+    const adminId = resolverAdminId(req);
+    const clave = semestreSolicitado({ semestrePrima: req.query.semestre }, hoyCO());
+    const r = PL.rangoSemestre(clave);
+    const [empSnap, provisiones, pagos] = await Promise.all([
+      db.collection('empleados').where('userId', '==', adminId).get(),
+      cargarProvisiones(adminId),
+      cargarPagosPrestaciones(adminId),
+    ]);
+    const filas = [];
+    empSnap.forEach(d => {
+      const emp = { id: d.id, ...d.data() };
+      if (emp.activo === false) return;
+      const legal = N.calcularPrimaSemestre(emp, { anio: r.anio, semestre: r.semestre });
+      if (!legal.aplica && legal.dias === 0 && !String(legal.motivoNoAplica).includes('fecha de ingreso')) return;
+      const pagosEmp = pagos.filter(esPagoPrimaVivo)
+        .filter(p => p.empleadoId === emp.id && PL.semestreDePagoPrima(p) === clave)
+        .map(p => ({ egresoId: p.egresoId, numero: p.numero, fecha: p.fecha, monto: num(p.monto),
+                     conDetalle: !!p.detalleLegal }));
+      const pagado = pagosEmp.reduce((a, p) => a + p.monto, 0);
+      filas.push({
+        empleadoId: emp.id, nombre: emp.nombre, documento: emp.documento || '', cargo: emp.cargo || '',
+        legal, causado: PL.primaCausadaEnSemestre(provisiones, emp.id, clave),
+        pagado, pendiente: Math.max(0, legal.valor - pagado), pagos: pagosEmp,
+      });
+    });
+    filas.sort((a, b) => String(a.nombre).localeCompare(String(b.nombre)));
+    res.json({
+      semestre: r,
+      etiqueta: r.semestre === 1 ? `enero a junio de ${r.anio}` : `julio a diciembre de ${r.anio}`,
+      vence: r.semestre === 1 ? `${r.anio}-06-30` : `${r.anio}-12-20`,
+      empleados: filas,
+      totalLegal: filas.reduce((a, f) => a + f.legal.valor, 0),
+      totalPagado: filas.reduce((a, f) => a + f.pagado, 0),
+      totalPendiente: filas.reduce((a, f) => a + f.pendiente, 0),
+    });
+  } catch (e) {
+    console.error('GET prestaciones/prima:', e);
+    res.status(500).json({ error: e.message || 'Error al calcular la prima del semestre' });
+  }
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ✅ PRIMA-LEGAL-001 · GET /api/prestaciones/pagos
+// ─────────────────────────────────────────────────────────────────────────────
+// Pagos de prestaciones (prima, intereses, cesantías, vacaciones) para
+// reimprimir el comprobante o anularlos. La PILA tiene su propia lista.
+// ═════════════════════════════════════════════════════════════════════════════
+router.get('/pagos', async (req, res) => {
+  try {
+    const adminId = resolverAdminId(req);
+    const [pagos, empSnap, compSnap] = await Promise.all([
+      cargarPagosPrestaciones(adminId),
+      db.collection('empleados').where('userId', '==', adminId).get(),
+      db.collection('companies').where('user_id', '==', adminId).get().catch(() => ({ docs: [] })),
+    ]);
+    const emps = {};
+    empSnap.forEach(d => { emps[d.id] = d.data(); });
+    const empresas = {};
+    (compSnap.docs || []).forEach(d => { empresas[d.id] = { nombre: d.data().name || d.data().nombre || '', nit: d.data().nit || '' }; });
+    const lista = pagos
+      .filter(p => PL.CONCEPTOS.includes(p.concepto))
+      .filter(p => p.tipoPago !== 'liquidacion_contrato')
+      .map(p => {
+        const e = emps[p.empleadoId] || {};
+        const em = empresas[p.empresaId] || {};
+        return {
+          id: p.id, egresoId: p.egresoId, numero: p.numero, fecha: p.fecha,
+          concepto: p.concepto, conceptoEtiqueta: p.conceptoEtiqueta || PL.ETIQUETAS[p.concepto],
+          tipoPago: p.tipoPago, tipoPagoEtiqueta: p.tipoPagoEtiqueta,
+          empleadoId: p.empleadoId || null, empleadoNombre: p.empleadoNombre || p.beneficiario || '',
+          empleadoDocumento: p.empleadoDocumento || e.documento || '',
+          empleadoTipoDocumento: p.empleadoTipoDocumento || e.tipoDocumento || 'CC',
+          empleadoCargo: p.empleadoCargo || e.cargo || '',
+          empresaNombre: p.empresaNombre || em.nombre || '', empresaNit: p.empresaNit || em.nit || '',
+          beneficiario: p.beneficiario || '', monto: num(p.monto), montoEnLetras: valorEnLetras(num(p.monto)),
+          formaPago: p.formaPago || '', notas: p.notas || '',
+          aplicadoAProvision: num(p.aplicadoAProvision), excedenteGasto: num(p.excedenteGasto),
+          semestrePrima: p.concepto === 'prima' ? PL.semestreDePagoPrima(p) : '',
+          detalleLegal: p.detalleLegal || null,
+          anticipoPrima: p.anticipoPrima || null,
+          anulado: p.anulado === true, motivoAnulacion: p.motivoAnulacion || '',
+        };
+      })
+      .sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)) || String(b.numero).localeCompare(String(a.numero)))
+      .slice(0, 300);
+    res.json({ pagos: lista });
+  } catch (e) {
+    console.error('GET prestaciones/pagos:', e);
+    res.status(500).json({ error: e.message || 'Error al cargar los pagos de prestaciones' });
+  }
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ✅ PRIMA-LEGAL-001 · POST /api/prestaciones/pagos/:egresoId/anular
+// ─────────────────────────────────────────────────────────────────────────────
+// "Editar" un pago de prestaciones = anularlo y registrarlo de nuevo. Nada se
+// borra: el egreso queda ANULADO con motivo, la plata vuelve a la caja/banco,
+// lo que descargó del pasivo queda otra vez pendiente y, si era prima con
+// anticipo ya cruzado contra un mes causado, ese cruce también se deshace.
+// ═════════════════════════════════════════════════════════════════════════════
+router.post('/pagos/:egresoId/anular', async (req, res) => {
+  try {
+    if (req.user.role !== 'admin') return res.status(403).json({ error: 'Solo el admin puede anular pagos de prestaciones' });
+    const adminId = resolverAdminId(req);
+    const motivo = String(req.body.motivo || '').trim();
+    if (motivo.length < 10) return res.status(400).json({ error: 'Escribí el motivo (mínimo 10 caracteres)' });
+    const verif = await verificarPin(req.user.uid || req.user.id, req.body.pin, 'anular_egreso');
+    if (!verif.ok) return res.status(403).json({ error: verif.error, codigo: verif.codigo });
+
+    const egresoRef = db.collection('egresos').doc(req.params.egresoId);
+    const egDoc = await egresoRef.get();
+    if (!egDoc.exists || egDoc.data().userId !== adminId) return res.status(404).json({ error: 'Pago no encontrado' });
+    const egreso = egDoc.data();
+    if (egreso.tipo !== 'pago_prestaciones') {
+      return res.status(400).json({ error: 'Ese egreso no es un pago de prestaciones. Si es PILA o liquidación, anulalo desde su propia lista.' });
+    }
+    if (egreso.anulado === true || egreso.estado === 'ANULADO') return res.status(400).json({ error: 'Ese pago ya está anulado' });
+
+    const pagoSnap = await db.collection('pagos_prestaciones')
+      .where('userId', '==', adminId).where('egresoId', '==', req.params.egresoId).get();
+    const pagoDoc = pagoSnap.docs.find(d => d.data().anulado !== true);
+    const pago = pagoDoc ? pagoDoc.data() : {};
+    const concepto = pago.concepto || egreso.conceptoPasivo;
+    const aplicaciones = pago.aplicaciones || [];
+    const cruces = pago.anticipoPrima?.cruces || [];
+    const monto = num(egreso.totalPagar) || num(egreso.monto);
+
+    // Cuánto revertir en cada provisión: lo aplicado por el pago + lo cruzado del anticipo
+    const porProvision = {};
+    for (const a of aplicaciones) {
+      const k = a.provisionId; if (!k) continue;
+      porProvision[k] = porProvision[k] || { aplicado: 0, cruce: 0 };
+      porProvision[k].aplicado += num(a.aplicar);
+    }
+    for (const c of cruces) {
+      const k = c.provisionId; if (!k) continue;
+      porProvision[k] = porProvision[k] || { aplicado: 0, cruce: 0 };
+      porProvision[k].cruce += num(c.valor);
+    }
+
+    await db.runTransaction(async (tx) => {
+      const lecturas = [];
+      for (const [id, v] of Object.entries(porProvision)) {
+        const ref = db.collection('provisiones_prestaciones').doc(id);
+        lecturas.push({ ref, v, doc: await tx.get(ref) });
+      }
+      const cajaRef = egreso.cajaId ? db.collection('cajas').doc(egreso.cajaId) : null;
+      const cajaDoc = cajaRef ? await tx.get(cajaRef) : null;
+
+      for (const { ref, v, doc } of lecturas) {
+        if (!doc.exists) continue;
+        const d = doc.data();
+        const aplicado = { ...(d.aplicado || {}) };
+        aplicado[concepto] = Math.max(0, num(aplicado[concepto]) - v.aplicado);
+        if (v.cruce > 0) aplicado.prima = Math.max(0, num(aplicado.prima) - v.cruce);
+        const upd = { aplicado, pagada: false, updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+        if (v.cruce > 0) {
+          upd.cruceAnticipoPrima = (d.cruceAnticipoPrima || []).filter(c => c.pagoId !== pagoDoc?.id);
+        }
+        tx.update(ref, upd);
+      }
+      tx.update(egresoRef, {
+        estado: 'ANULADO', anulado: true,
+        motivoAnulacion: motivo, anuladoPor: req.user.email,
+        anuladoEn: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      });
+      if (pagoDoc) {
+        const upd = { anulado: true, motivoAnulacion: motivo, anuladoPor: req.user.email, anuladoEn: new Date().toISOString() };
+        if (pago.anticipoPrima) upd['anticipoPrima.pendiente'] = 0;
+        tx.update(pagoDoc.ref, upd);
+      }
+      if (cajaDoc && cajaDoc.exists) {
+        tx.update(cajaRef, { saldo: admin.firestore.FieldValue.increment(monto),
+                             updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+        tx.set(db.collection('movimientos').doc(), {
+          userId: adminId, cajaId: egreso.cajaId, tipo: 'ingreso', monto,
+          concepto: `Anulación ${egreso.numero}: ${pago.conceptoEtiqueta || 'pago de prestaciones'}`,
+          referencia: egreso.numero, egresoId: req.params.egresoId, creadoPor: req.user.email,
+          createdAt: admin.firestore.FieldValue.serverTimestamp()
+        });
+      }
+    });
+
+    await registrarAuditoria({
+      accion: 'PAGO_PRESTACIONES_ANULADO', modulo: 'prestaciones',
+      descripcion: `Pago ${egreso.numero} (${pago.conceptoEtiqueta || concepto}${pago.empleadoNombre ? ` · ${pago.empleadoNombre}` : ''}) por ${fmt(monto)} anulado. ` +
+                   `El dinero volvió a la caja/banco y el pasivo quedó como antes del pago. Motivo: ${motivo}`,
+      usuarioId: adminId, usuarioNombre: req.user.email, documento: egreso.numero,
+      datos: { egresoId: req.params.egresoId, monto, cajaId: egreso.cajaId, concepto, aplicaciones, cruces, motivo }
+    });
+
+    res.json({ ok: true, numero: egreso.numero, dineroReversado: monto, concepto, empleadoId: pago.empleadoId || null,
+      mensaje: `Pago ${egreso.numero} anulado. ${fmt(monto)} volvieron a la caja/banco y el pasivo quedó como antes del pago. Ya podés registrarlo de nuevo con el valor correcto.` });
+  } catch (e) {
+    console.error('POST prestaciones/pagos/anular:', e);
+    res.status(500).json({ error: e.message || 'Error al anular el pago' });
+  }
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
 // GET /api/prestaciones/alertas
 // ─────────────────────────────────────────────────────────────────────────────
 // Avisos que dependen de los DATOS del tenant, no de una fecha fija del
@@ -1868,14 +2230,28 @@ router.get('/alertas', async (req, res) => {
       const limite = `${anio}-${String(o.mes).padStart(2, '0')}-${String(o.dia).padStart(2, '0')}`;
       const diasFaltan = Math.round((new Date(limite + 'T00:00:00') - new Date(hoy + 'T00:00:00')) / 86400000);
       if (diasFaltan < 0 || diasFaltan > 30) continue;
-      const saldo = pasivo.porConcepto[o.concepto] || 0;
+      let saldo = pasivo.porConcepto[o.concepto] || 0;
+      let texto = `Tu pasivo acumulado de ${PL.ETIQUETAS[o.concepto]} es ${fmt(saldo)}. ` +
+                  `Registrá el pago desde Empleados → Pasivo laboral para que se descargue del balance.`;
+      // ✅ PRIMA-LEGAL-001: la prima se avisa por lo que exige la ley menos lo
+      // ya pagado, no por el saldo provisionado (que no incluye el último mes).
+      if (o.concepto === 'prima') {
+        const semestre = o.mes === 6 ? 1 : 2;
+        const clave = `${anio}-${semestre}`;
+        const pagosPrima = await cargarPagosPrestaciones(adminId);
+        saldo = empleados.filter(e => e.activo !== false).reduce((a, e) => {
+          const l = N.calcularPrimaSemestre(e, { anio, semestre });
+          return a + (l.aplica ? Math.max(0, l.valor - primaPagadaEnSemestre(pagosPrima, e.id, clave)) : 0);
+        }, 0);
+        texto = `Por ley te falta pagar ${fmt(saldo)} de prima. Usá "Pagar prima del semestre" en Empleados → Pasivo laboral: ` +
+                `el valor sale calculado por trabajador y el comprobante se imprime para firma.`;
+      }
       if (saldo <= 0) continue;
       alertas.push({
         id: `oblig_${o.concepto}_${o.mes}`, nivel: diasFaltan <= 7 ? 'grave' : 'media',
         tipo: 'obligacion_laboral',
         titulo: `${o.titulo} — vence en ${diasFaltan} día(s)`,
-        texto: `Tu pasivo acumulado de ${PL.ETIQUETAS[o.concepto]} es ${fmt(saldo)}. ` +
-               `Registrá el pago desde Empleados → Pasivo laboral para que se descargue del balance.`,
+        texto,
         fecha: limite, concepto: o.concepto, saldo
       });
     }

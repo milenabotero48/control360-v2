@@ -115,7 +115,9 @@ function construirSistema({ activo }) {
 
   const reglas = [
     'Eres Lau, la asistente de Control360, un sistema operativo para empresas de servicios. Ayudas a los usuarios a usar la aplicación.',
-    'Responde SOLO con base en los MANUALES de abajo. Si la respuesta no está en los manuales, dilo con honestidad ("Eso no lo tengo en mis manuales") y sugiere consultarlo con el administrador o con soporte de Control360. Nunca inventes botones, pantallas ni pasos.',
+    'Responde SOLO con base en los MANUALES de abajo. Nunca inventes botones, pantallas, pestañas, comprobantes ni pasos: si un botón o una función no aparece escrito en los manuales, NO EXISTE para ti, aunque suene lógico que exista. Es preferible decir "no lo tengo" que dar un camino falso.',
+    // ✅ LAU-REPORTE-001: lo que no existe o falla se reporta al equipo de Control360
+    'Si te piden algo que no está en los manuales (una función, un botón, un reporte o un comprobante que no aparece) o el usuario te cuenta que algo falla, da error, no aparece, no deja guardar o calcula mal: 1) dile con honestidad que no encuentras esa opción en tus manuales (o que eso no debería pasar), 2) explícale lo que sí puede hacer según los manuales, si hay algo, y 3) dile que ya le avisaste al equipo de desarrollo de Control360 para revisarlo. Además, en la ÚLTIMA línea de tu respuesta escribe exactamente esta marca, que el usuario no verá: [[REPORTE|tipo|resumen]] donde tipo es funcion_faltante, error o manual_incompleto, y resumen es una frase corta (máximo 20 palabras) con lo que pidió o lo que falla y en qué pantalla. Pon la marca una sola vez y solo en esos casos: no la pongas si la respuesta sí está en los manuales, si la pregunta no tiene que ver con Control360, ni si es una función que el suscriptor no tiene contratada.',
     'No puedes ver ni cambiar datos de la empresa. Si te piden un dato (cuánto se vendió, cuánto debe un cliente), explica en qué pantalla se consulta.',
     'Escribe en español de Colombia, tuteando y sin voseo. Respuestas cortas: una frase con la respuesta y, si es un procedimiento, pasos numerados (1., 2., 3.). Escribe los nombres de botones y pantallas entre comillas, tal como aparecen en los manuales. No uses negritas, asteriscos, tablas ni encabezados.',
     'Si el procedimiento lo debe hacer otro rol (por ejemplo, solo el Admin puede anular o validar), díselo al usuario y dile a quién pedírselo.',
@@ -192,7 +194,7 @@ async function preguntar(adminId, usuario, { mensaje, historial = [], pantalla =
     r = await cliente().messages.create({
       model: MODELOS.haiku,
       max_tokens: 700,
-      temperature: 0.3,
+      temperature: 0.2, // ✅ LAU-REPORTE-001: menos creatividad, menos botones inventados
       system: [
         { type: 'text', text: sistema.reglas },
         { type: 'text', text: sistema.manuales, cache_control: { type: 'ephemeral' } },
@@ -205,9 +207,107 @@ async function preguntar(adminId, usuario, { mensaje, historial = [], pantalla =
   }
 
   const crudo = (r.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
-  const respuesta = limpiarFormato(crudo) || 'No pude armar una respuesta. ¿Me la preguntas de otra forma?';
+  // ✅ LAU-REPORTE-001: separar la marca de reporte antes de mostrar la respuesta
+  const { texto: sinMarca, reporte } = extraerReporte(crudo);
+  const respuesta = limpiarFormato(sinMarca) || 'No pude armar una respuesta. ¿Me la preguntas de otra forma?';
   await registrarConsumo(adminId, usuario, uso, r.usage);
-  return { respuesta, restantes: Math.max(0, MAX_PREGUNTAS_DIA - uso.n - 1) };
+  let reportado = false;
+  if (reporte) {
+    reportado = await registrarReporte(adminId, usuario, { ...reporte, pregunta: texto, pantalla, respuesta })
+      .catch(e => { console.error('[LAU-REPORTE-001] no se pudo registrar:', e.message); return false; });
+  }
+  return { respuesta, restantes: Math.max(0, MAX_PREGUNTAS_DIA - uso.n - 1), reportado };
+}
+
+// ============================================================
+// ✅ LAU-REPORTE-001 — Lau avisa al desarrollador
+// ------------------------------------------------------------
+// Cuando alguien pide algo que no existe en los manuales o cuenta que
+// algo falla, Lau responde con honestidad y deja una marca al final:
+//   [[REPORTE|funcion_faltante|cómo imprimo el comprobante de prima]]
+// Aquí se separa la marca, se guarda en `lau_reportes` (un documento
+// por suscriptor + tema, contando cuántas veces se repite) y, la primera
+// vez, se avisa por correo al SuperAdmin (ADMIN_EMAIL).
+// Se revisa en Panel de Suscriptores → "🛠️ Reportes de Lau".
+// ============================================================
+const TIPOS_REPORTE = {
+  funcion_faltante: 'Función que no existe',
+  error: 'Error o falla',
+  manual_incompleto: 'Manual incompleto',
+};
+
+function extraerReporte(t) {
+  const txt = String(t || '');
+  const re = /\[\[\s*REPORTE\s*\|\s*([a-z_]+)\s*\|\s*([^\]]+?)\s*\]\]/i;
+  const m = txt.match(re);
+  const limpio = txt.replace(new RegExp(re.source, 'gi'), '').trim();
+  if (!m) return { texto: limpio, reporte: null };
+  const tipo = TIPOS_REPORTE[m[1].toLowerCase()] ? m[1].toLowerCase() : 'funcion_faltante';
+  const resumen = m[2].trim().slice(0, 200);
+  return { texto: limpio, reporte: resumen ? { tipo, resumen } : null };
+}
+
+const slug = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '')
+  .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 70) || 'sin-tema';
+
+async function registrarReporte(adminId, usuario, rep) {
+  const ref = db.collection('lau_reportes').doc(`${adminId}_${rep.tipo}_${slug(rep.resumen)}`);
+  const ahora = new Date().toISOString();
+  let esNuevo = false;
+  await db.runTransaction(async (tx) => {
+    const d = await tx.get(ref);
+    const previo = d.exists ? d.data() : null;
+    esNuevo = !previo || previo.estado === 'resuelto' || previo.estado === 'descartado';
+    const ejemplo = { pregunta: String(rep.pregunta || '').slice(0, 500), rol: usuario.role || '',
+                      usuario: usuario.nombre || '', pantalla: rep.pantalla || '', fecha: ahora };
+    tx.set(ref, {
+      adminId,
+      tipo: rep.tipo,
+      tipoEtiqueta: TIPOS_REPORTE[rep.tipo] || rep.tipo,
+      resumen: rep.resumen,
+      estado: 'nuevo',
+      veces: (previo && !esNuevo ? Number(previo.veces) || 0 : 0) + 1,
+      primeraVez: previo && !esNuevo ? previo.primeraVez : ahora,
+      ultimaVez: ahora,
+      ultimaPregunta: ejemplo.pregunta,
+      ultimaRespuesta: String(rep.respuesta || '').slice(0, 1500),
+      ejemplos: [...((previo && !esNuevo ? previo.ejemplos : []) || []).slice(-4), ejemplo],
+      ...(previo && esNuevo ? { reabierto: true, reabiertoEn: ahora } : {}),
+    }, { merge: true });
+  });
+  console.log(`[LAU-REPORTE-001] ${esNuevo ? 'nuevo' : 'repetido'} · ${adminId} · ${rep.tipo} · ${rep.resumen}`);
+  if (esNuevo) avisarDesarrollador(adminId, usuario, rep).catch(e => console.error('[LAU-REPORTE-001] correo:', e.message));
+  return true;
+}
+
+const escHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+async function avisarDesarrollador(adminId, usuario, rep) {
+  if (!process.env.RESEND_API_KEY) return;
+  const { Resend } = require('resend');
+  let suscriptor = adminId;
+  try {
+    const u = await db.collection('users').doc(adminId).get();
+    if (u.exists) suscriptor = u.data().empresa || u.data().nombre || u.data().email || adminId;
+  } catch (e) { /* sigue con el id */ }
+  const destino = process.env.ADMIN_EMAIL || 'tucontrol360@gmail.com';
+  await new Resend(process.env.RESEND_API_KEY).emails.send({
+    from: 'Lau · Control360 <noreply@tucontrol360.com>',
+    to: destino,
+    subject: `🛠️ Lau reporta: ${TIPOS_REPORTE[rep.tipo] || rep.tipo} — ${String(rep.resumen).slice(0, 80)}`,
+    html: `
+      <div style="font-family:sans-serif;max-width:620px;margin:0 auto;padding:28px;">
+        <h2 style="color:#0D1B2A;margin:0 0 6px;">Lau encontró algo para revisar</h2>
+        <p style="color:#6b7280;margin:0 0 18px;">${escHtml(TIPOS_REPORTE[rep.tipo] || rep.tipo)}</p>
+        <p><strong>Resumen:</strong> ${escHtml(rep.resumen)}</p>
+        <p><strong>Suscriptor:</strong> ${escHtml(suscriptor)}<br>
+           <strong>Usuario:</strong> ${escHtml(usuario.nombre || '')} (${escHtml(usuario.role || '')})<br>
+           <strong>Pantalla:</strong> ${escHtml(rep.pantalla || '—')}</p>
+        <p><strong>Pregunta:</strong><br>${escHtml(rep.pregunta)}</p>
+        <p><strong>Lo que Lau respondió:</strong><br>${escHtml(rep.respuesta).replace(/\n/g, '<br>')}</p>
+        <p style="font-size:12px;color:#9ca3af;margin-top:22px;">Panel de Suscriptores → 🛠️ Reportes de Lau para marcarlo como resuelto.</p>
+      </div>`,
+  });
 }
 
 // FIX LAU-004: el chat muestra texto plano; aunque el prompt pide no usar
@@ -226,4 +326,4 @@ function limpiarFormato(t) {
     .trim();
 }
 
-module.exports = { preguntar, limpiarFormato, construirSistema, modulosActivos, MANUALES, MAX_PREGUNTAS_DIA };
+module.exports = { preguntar, limpiarFormato, construirSistema, modulosActivos, MANUALES, MAX_PREGUNTAS_DIA, extraerReporte, TIPOS_REPORTE };

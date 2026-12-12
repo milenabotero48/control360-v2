@@ -19,6 +19,9 @@ export const lauApi = {
   planDe: (adminId) => axios.get(`${API}/lau/superadmin/${adminId}`, { headers: headers() }).then(r => r.data),
   iniciarDemo: (adminId, dias = 15) => axios.post(`${API}/lau/superadmin/${adminId}/demo`, { dias }, { headers: headers() }).then(r => r.data),
   marcarPagado: (adminId) => axios.post(`${API}/lau/superadmin/${adminId}/pagado`, {}, { headers: headers() }).then(r => r.data),
+  // ✅ LAU-REPORTE-001
+  reportes: (estado = 'nuevo') => axios.get(`${API}/lau/reportes-superadmin`, { params: { estado }, headers: headers() }).then(r => r.data),
+  actualizarReporte: (id, estado, nota = '') => axios.post(`${API}/lau/reportes-superadmin/${encodeURIComponent(id)}`, { estado, nota }, { headers: headers() }).then(r => r.data),
 };
 
 // Módulo del item → clave de página de App.js

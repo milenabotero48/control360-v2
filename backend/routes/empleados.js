@@ -32,6 +32,7 @@ const N = require('../services/nominaColombia');
 // ✅ NOMINA-PASIVO-001: el saldo del pasivo (causado − pagado) se calcula en un
 // solo lugar y lo comparten esta ruta, prestaciones.js y el ERI.
 const PL = require('../services/pasivoLaboral');
+const AP = require('../services/anticipoPrima'); // ✅ PRIMA-LEGAL-001
 
 const resolverAdminId = (req) => req.adminId || req.user?.uid || req.user?.id || null;
 const hoyCO = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
@@ -670,6 +671,9 @@ router.post('/provisiones/causar', async (req, res) => {
     const omitidos = [];
     const batch = db.batch();
     let totalPrestaciones = 0;
+    // ✅ PRIMA-LEGAL-001: prima de este mes ya pagada por anticipado (20 de dic)
+    const cruzarAnticipo = await AP.prepararCruzador(adminId);
+    const periodoCausado = `${anio}-${String(mes).padStart(2, '0')}`;
 
     for (const emp of empleados) {
       if (!N.vigenteEnMes(emp, anio, mes)) { continue; }
@@ -698,6 +702,9 @@ router.post('/provisiones/causar', async (req, res) => {
       }
 
       const ref = db.collection('provisiones_prestaciones').doc();
+      // ✅ PRIMA-LEGAL-001
+      const cruce = AP.cruzarEnBatch(batch, cruzarAnticipo, ref, emp.id, periodoCausado,
+        Number(p.prestaciones?.prima?.valor) || 0);
       batch.set(ref, {
         userId: adminId,
         empleadoId: emp.id,
@@ -724,7 +731,8 @@ router.post('/provisiones/causar', async (req, res) => {
         tipoERI: 'gasto_personal',
         // ✅ NOMINA-PASIVO-001: cuánto de cada concepto lleva pagado. Un doc
         // viejo sin este campo se lee como cero — no hace falta migrar nada.
-        aplicado: { cesantias: 0, interesesCesantias: 0, prima: 0, vacaciones: 0 },
+        aplicado: { cesantias: 0, interesesCesantias: 0, prima: cruce.aplicadoPrima, vacaciones: 0 },
+        cruceAnticipoPrima: cruce.cruceAnticipoPrima, // ✅ PRIMA-LEGAL-001
         // ✅ FASE 3 (apagada por defecto): si el suscriptor activó la causación
         // de aportes patronales, esta provisión los lleva como PASIVO y el ERI
         // los causa. Si está apagado, los aportes siguen entrando al gasto
@@ -798,7 +806,9 @@ router.post('/provisiones/:anio/:mes/revertir', async (req, res) => {
     let n = 0, total = 0;
     snap.forEach(d => {
       if (d.data().revertida === true) return;
+      AP.devolverEnBatch(batch, d.data()); // ✅ PRIMA-LEGAL-001: el anticipo vuelve a quedar pendiente
       batch.update(d.ref, {
+        cruceAnticipoPrima: [],
         revertida: true, revertidaPor: req.user.email,
         revertidaEn: new Date().toISOString(), motivoReversion: motivo.trim()
       });
