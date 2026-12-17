@@ -261,6 +261,24 @@ router.get('/provisionales-pendientes', async (req, res) => {
   }
 });
 
+// ═════════════════════════════════════════════════════════════════════════════
+// ✅ EGRESO-EMPRESA-001 — La empresa del egreso debe ser del mismo suscriptor
+// ─────────────────────────────────────────────────────────────────────────────
+// Un suscriptor puede tener varias empresas (ej. persona natural + SAS) con
+// cajas compartidas. El gasto pertenece a UNA empresa (exógena, informes de
+// cierre), independiente de la caja de donde salió la plata.
+// `companies` usa `user_id` como campo de tenant (no adminId).
+// Devuelve { id, nombre } o null si la empresa no existe o es de otro tenant.
+// ═════════════════════════════════════════════════════════════════════════════
+async function empresaDelTenant(adminId, empresaId) {
+  if (!empresaId) return null;
+  const doc = await db.collection('companies').doc(String(empresaId)).get();
+  if (!doc.exists) return null;
+  const d = doc.data() || {};
+  if (d.user_id !== adminId) return null;
+  return { id: doc.id, nombre: d.name || d.nombre || d.razonSocial || doc.id };
+}
+
 // ─── POST /api/egresos ────────────────────────────────────────────────────────
 router.post('/', async (req, res) => {
   try {
@@ -280,6 +298,11 @@ router.post('/', async (req, res) => {
 
     if (!concepto?.trim()) return res.status(400).json({ error: 'Concepto requerido' });
     if (!monto || Number(monto) <= 0) return res.status(400).json({ error: 'Monto inválido' });
+
+    // ✅ EGRESO-EMPRESA-001: si llega empresa, debe ser del mismo suscriptor
+    if (empresaId && !(await empresaDelTenant(req.adminId || req.user.uid, empresaId))) {
+      return res.status(400).json({ error: 'La empresa elegida no pertenece a tu cuenta' });
+    }
 
     // ══════════════════════════════════════════════════════════════════════
     // ✅ EGRESO-PROV-001 — LEGALIZACIÓN DE ANTICIPO
@@ -526,6 +549,12 @@ router.put('/:id', async (req, res) => {
     if (!doc.exists) return res.status(404).json({ error: 'Egreso no encontrado' });
 
     const egreso = doc.data();
+    // ✅ EGRESO-EMPRESA-001: aislamiento por tenant y empresa del mismo suscriptor
+    const adminIdPut = req.adminId || req.user.uid;
+    if (egreso.userId && egreso.userId !== adminIdPut) return res.status(404).json({ error: 'Egreso no encontrado' });
+    if (req.body.empresaId && req.body.empresaId !== egreso.empresaId && !(await empresaDelTenant(adminIdPut, req.body.empresaId))) {
+      return res.status(400).json({ error: 'La empresa elegida no pertenece a tu cuenta' });
+    }
     if (egreso.estado === 'PAGADO') {
       return res.status(400).json({ error: 'Egreso pagado. Usa /editar-pagado con PIN admin.' });
     }
@@ -845,6 +874,15 @@ router.post('/:id/editar-pagado', async (req, res) => {
     if (!doc.exists) return res.status(404).json({ error: 'Egreso no encontrado' });
 
     const egresoAnterior = doc.data();
+    // ✅ EGRESO-EMPRESA-001: aislamiento por tenant (antes no se validaba) y
+    // la empresa nueva, si cambia, debe ser del mismo suscriptor.
+    const adminIdEditar = req.adminId || req.user.uid;
+    if (egresoAnterior.userId && egresoAnterior.userId !== adminIdEditar) {
+      return res.status(404).json({ error: 'Egreso no encontrado' });
+    }
+    if (empresaId && empresaId !== egresoAnterior.empresaId && !(await empresaDelTenant(adminIdEditar, empresaId))) {
+      return res.status(400).json({ error: 'La empresa elegida no pertenece a tu cuenta' });
+    }
     const montoAnterior = Number(egresoAnterior.monto);
     const montoNuevo = Number(monto) || montoAnterior;
 
@@ -994,6 +1032,86 @@ router.post('/:id/editar-pagado', async (req, res) => {
   } catch (e) {
     console.error('POST editar-pagado:', e);
     res.status(500).json({ error: 'Error al editar egreso pagado' });
+  }
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ✅ EGRESO-EMPRESA-001 — POST /api/egresos/:id/reclasificar-empresa
+// ─────────────────────────────────────────────────────────────────────────────
+// Caso real (17-dic-2026, EGR-0858): un gasto pagado con el efectivo de una
+// empresa pertenecía a la SAS. Como la pantalla no permitía cambiar la
+// empresa, se ANULÓ — y anular le dice al sistema que la plata nunca salió:
+// la caja quedó con $29.700 que no estaban.
+//
+// Reclasificar cambia SOLO la empresa a la que pertenece el gasto. No toca
+// caja, monto, fecha ni estado. Admin + PIN + motivo, auditoría completa.
+// ═════════════════════════════════════════════════════════════════════════════
+router.post('/:id/reclasificar-empresa', async (req, res) => {
+  try {
+    if (req.user.role !== 'admin') return res.status(403).json({ error: 'Solo el admin puede reclasificar egresos' });
+
+    const { pin, motivo, empresaId } = req.body;
+    if (!empresaId) return res.status(400).json({ error: 'Elige la empresa a la que pertenece el gasto' });
+    if (!motivo?.trim() || motivo.trim().length < 10) {
+      return res.status(400).json({ error: 'El motivo debe explicar la corrección (mínimo 10 caracteres)' });
+    }
+
+    const verif = await verificarPinUsuario(req.user.uid || req.user.id, pin, 'reclasificar_egreso_empresa');
+    if (!verif.ok) return res.status(403).json({ error: verif.error, codigo: verif.codigo });
+
+    const adminIdRec = req.adminId || req.user.uid;
+    const ref = db.collection('egresos').doc(req.params.id);
+    const doc = await ref.get();
+    if (!doc.exists) return res.status(404).json({ error: 'Egreso no encontrado' });
+    const egreso = doc.data();
+    if (egreso.userId && egreso.userId !== adminIdRec) return res.status(404).json({ error: 'Egreso no encontrado' });
+    if (egreso.anulado === true || egreso.estado === 'ANULADO') {
+      return res.status(400).json({ error: 'Un egreso anulado no se reclasifica. Regístralo de nuevo con la empresa correcta.' });
+    }
+    if ((egreso.empresaId || '') === empresaId) {
+      return res.status(400).json({ error: 'El egreso ya pertenece a esa empresa' });
+    }
+
+    const empresaNueva = await empresaDelTenant(adminIdRec, empresaId);
+    if (!empresaNueva) return res.status(400).json({ error: 'La empresa elegida no pertenece a tu cuenta' });
+    const empresaAnterior = egreso.empresaId ? await empresaDelTenant(adminIdRec, egreso.empresaId) : null;
+
+    await ref.update({
+      empresaId: empresaNueva.id,
+      reclasificaciones: admin.firestore.FieldValue.arrayUnion({
+        de: egreso.empresaId || '',
+        deNombre: empresaAnterior?.nombre || 'Sin empresa',
+        a: empresaNueva.id,
+        aNombre: empresaNueva.nombre,
+        motivo: motivo.trim(),
+        por: req.user.email,
+        en: new Date().toISOString()
+      }),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+
+    await registrarAuditoria({
+      accion: 'EGRESO_RECLASIFICADO_EMPRESA',
+      modulo: 'egresos',
+      descripcion: `${egreso.numero}: empresa ${empresaAnterior?.nombre || 'Sin empresa'} → ${empresaNueva.nombre} por ${req.user.email}. Motivo: ${motivo.trim()}`,
+      usuarioId: adminIdRec,
+      usuarioNombre: req.user.email,
+      documento: egreso.numero,
+      datos: {
+        egresoId: req.params.id,
+        numero: egreso.numero,
+        empresaAnteriorId: egreso.empresaId || '',
+        empresaNuevaId: empresaNueva.id,
+        monto: Number(egreso.totalPagar || egreso.monto) || 0,
+        cajaId: egreso.cajaId || '',
+        motivo: motivo.trim()
+      }
+    });
+
+    res.json({ ok: true, id: req.params.id, empresaId: empresaNueva.id, empresaNombre: empresaNueva.nombre });
+  } catch (e) {
+    console.error('POST reclasificar-empresa:', e);
+    res.status(500).json({ error: 'Error al reclasificar el egreso' });
   }
 });
 

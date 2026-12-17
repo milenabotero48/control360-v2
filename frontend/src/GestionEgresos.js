@@ -451,6 +451,9 @@ const calcularTotales = (monto, ivaPct, retenPct) => {
 };
 
 // ─── Modal Nuevo / Editar ─────────────────────────────────────────────────────
+// ✅ EGRESO-EMPRESA-001: nombre visible de una empresa (colección companies usa `name`)
+const nombreEmpresa = (e) => e?.name || e?.nombre || e?.razonSocial || 'Empresa';
+
 function ModalEgreso({ egreso, empresas, cajas, formasPago, formasPagoConfig, categoriasList, provisionales, provisionalInicial, onSave, onClose, categoriasMeta = [], vehiculos = [], egresosRecientes = [], empleados = [], causacionSSActiva = false, onNavegar }) {
   const [form, setForm] = useState({
     concepto: '', proveedor: '', categoria: (categoriasList || CATEGORIAS_DEFAULT)[0],
@@ -463,6 +466,10 @@ function ModalEgreso({ egreso, empresas, cajas, formasPago, formasPagoConfig, ca
     ...(egreso || {})
   });
   const [saving, setSaving] = useState(false);
+  // ✅ EGRESO-EMPRESA-001: si el usuario eligió la empresa a mano, cambiar la
+  // forma de pago ya no la sobrescribe con la empresa de la caja.
+  const [empresaTocada, setEmpresaTocada] = useState(!!egreso?.empresaId);
+  const hayVariasEmpresas = (empresas || []).length >= 2;
   const [retenPersonalizada, setRetenPersonalizada] = useState(false);
   const [productosCompra, setProductosCompra] = useState(egreso?.productosCompra || []);
   const [productosDisponibles, setProductosDisponibles] = useState([]);
@@ -590,6 +597,8 @@ function ModalEgreso({ egreso, empresas, cajas, formasPago, formasPagoConfig, ca
     set('formaPago', nombre);
     set('cajaId', caja?.id || '');
     set('cajaLabel', caja?.nombre || '');
+    // ✅ EGRESO-EMPRESA-001: por defecto el gasto queda en la empresa de la caja
+    if (!empresaTocada && caja?.empresaId) set('empresaId', caja.empresaId);
   };
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -619,6 +628,8 @@ function ModalEgreso({ egreso, empresas, cajas, formasPago, formasPagoConfig, ca
 
   const handleSubmit = async () => {
     if (!form.concepto.trim()) return alert('El concepto es requerido');
+    // ✅ EGRESO-EMPRESA-001: con dos o más empresas, el gasto debe quedar en una
+    if (hayVariasEmpresas && !form.empresaId) return alert('Elige a qué empresa pertenece este gasto');
     // ✅ EGRESO-PROV-001: la legalización mueve plata en caja → exige PIN
     if (esLegalizar) {
       if (!/^\d{4}$/.test(String(form.pinLegal || ''))) return alert('El PIN debe ser de 4 dígitos');
@@ -1227,6 +1238,31 @@ function ModalEgreso({ egreso, empresas, cajas, formasPago, formasPagoConfig, ca
           </div>
           )}
 
+          {/* ✅ EGRESO-EMPRESA-001 — A qué empresa pertenece el gasto.
+              Las cajas pueden ser compartidas: la caja dice de dónde salió la
+              plata; la empresa dice de quién es el gasto (exógena, cierre). */}
+          {hayVariasEmpresas && (() => {
+            const cajaSel = (cajas || []).find(c => c.id === form.cajaId);
+            const empCaja = cajaSel?.empresaId ? (empresas || []).find(e => e.id === cajaSel.empresaId) : null;
+            const distinta = empCaja && form.empresaId && empCaja.id !== form.empresaId;
+            const empSel = (empresas || []).find(e => e.id === form.empresaId);
+            return (
+              <div style={{ ...S.field, marginTop: 14 }}>
+                <label style={S.label}>¿A qué empresa pertenece este gasto? *</label>
+                <select style={S.select} value={form.empresaId || ''}
+                  onChange={e => { setEmpresaTocada(true); set('empresaId', e.target.value); }}>
+                  <option value="">— Elige la empresa —</option>
+                  {(empresas || []).map(emp => <option key={emp.id} value={emp.id}>{nombreEmpresa(emp)}</option>)}
+                </select>
+                {distinta && (
+                  <div style={{ fontSize: 12, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 8, padding: '8px 10px', marginTop: 6 }}>
+                    ℹ️ La plata sale de una caja de <strong>{nombreEmpresa(empCaja)}</strong> y el gasto queda en <strong>{nombreEmpresa(empSel)}</strong>.
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Notas */}
           <div style={{ ...S.field, marginTop: 14 }}>
             <label style={S.label}>Notas internas</label>
@@ -1358,7 +1394,96 @@ function ModalPagar({ egreso, cajas, formasPago, formasPagoConfig, onPagar, onCl
 // ─── Modal Anular Egreso Pagado ──────────────────────────────────────────────────
 // Permite anular egresos PAGADOS: requiere PIN admin + motivo.
 // Revierte el dinero a la caja automáticamente.
-function ModalAnularEgreso({ egreso, onAnular, onClose }) {
+// ═════════════════════════════════════════════════════════════════════════════
+// ✅ EGRESO-EMPRESA-001 — ModalReclasificarEmpresa
+// ─────────────────────────────────────────────────────────────────────────────
+// Cambia SOLO la empresa a la que pertenece un egreso pagado. La caja, el
+// monto y la fecha no se tocan. Es la alternativa correcta a anular cuando
+// el gasto sí ocurrió pero se registró en la empresa equivocada.
+// ═════════════════════════════════════════════════════════════════════════════
+function ModalReclasificarEmpresa({ egreso, empresas = [], onConfirmar, onClose }) {
+  const [empresaId, setEmpresaId] = useState('');
+  const [motivo, setMotivo] = useState('');
+  const [pin, setPin] = useState('');
+  const [guardando, setGuardando] = useState(false);
+  const [error, setError] = useState('');
+  const [listo, setListo] = useState(null);
+  const actual = empresas.find(e => e.id === egreso.empresaId);
+  const opciones = empresas.filter(e => e.id !== egreso.empresaId);
+
+  const confirmar = async () => {
+    if (!empresaId) return setError('Elige la empresa a la que pertenece el gasto');
+    if (motivo.trim().length < 10) return setError('Explica el motivo (mínimo 10 caracteres)');
+    if (!/^\d{4}$/.test(pin)) return setError('El PIN debe ser de 4 dígitos');
+    setGuardando(true); setError('');
+    try {
+      await onConfirmar(empresaId, motivo.trim(), pin);
+      setListo(empresas.find(e => e.id === empresaId));
+    } catch (e) {
+      setError(e.response?.data?.error || e.message || 'No se pudo reclasificar');
+    }
+    setGuardando(false);
+  };
+
+  return (
+    <div style={S.overlay}>
+      <div style={{ ...S.modal, maxWidth: 500 }}>
+        <div style={S.modalHeader}>
+          <h3 style={S.modalTitle}>🏢 Cambiar empresa del gasto</h3>
+          <button onClick={onClose} style={S.closeBtn}>✕</button>
+        </div>
+        <div style={S.modalBody}>
+          {listo ? (
+            <>
+              <div style={{ background: '#dcfce7', border: '1px solid #bbf7d0', borderRadius: 10, padding: 16, textAlign: 'center', marginBottom: 16 }}>
+                <div style={{ fontSize: 30, marginBottom: 6 }}>✅</div>
+                <div style={{ fontSize: 14, fontWeight: 700, color: '#166534' }}>{egreso.numero} ahora pertenece a {nombreEmpresa(listo)}</div>
+                <div style={{ fontSize: 12, color: '#4b5563', marginTop: 6 }}>La caja no se movió. El cambio quedó en la auditoría.</div>
+              </div>
+              <div style={S.modalFooter}><button onClick={onClose} style={S.btnPrimary}>Cerrar</button></div>
+            </>
+          ) : (
+            <>
+              <div style={{ background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: 10, padding: 12, marginBottom: 14, fontSize: 13, color: '#075985' }}>
+                Usa esta opción cuando el gasto <strong>sí ocurrió</strong> pero quedó en la empresa equivocada. <strong>La caja no cambia</strong>: la plata ya salió.
+              </div>
+              <div style={{ background: '#f9fafb', border: '1px solid #e5e7eb', borderRadius: 10, padding: 12, marginBottom: 14 }}>
+                <div style={{ fontSize: 13, fontWeight: 600, color: '#1e293b' }}>{egreso.numero} · {egreso.concepto}</div>
+                <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>
+                  {fmt(egreso.totalPagar || egreso.monto)} · Empresa actual: <strong>{actual ? nombreEmpresa(actual) : 'Sin empresa'}</strong>
+                </div>
+              </div>
+              {error && <div style={{ background: '#fee2e2', border: '1px solid #fca5a5', borderRadius: 8, padding: '10px 14px', fontSize: 13, color: '#991b1b', marginBottom: 12 }}>{error}</div>}
+              <div style={S.field}>
+                <label style={S.label}>Pasar el gasto a *</label>
+                <select style={S.select} value={empresaId} onChange={e => setEmpresaId(e.target.value)}>
+                  <option value="">— Elige la empresa —</option>
+                  {opciones.map(emp => <option key={emp.id} value={emp.id}>{nombreEmpresa(emp)}</option>)}
+                </select>
+              </div>
+              <div style={S.field}>
+                <label style={S.label}>Motivo *</label>
+                <textarea style={{ ...S.input, height: 64, resize: 'vertical' }} value={motivo} onChange={e => setMotivo(e.target.value)}
+                  placeholder="Ej.: la compra es de la SAS, se pagó con el efectivo de la sala de ventas" />
+              </div>
+              <div style={S.field}>
+                <label style={S.label}>PIN admin *</label>
+                <input type="password" style={S.input} value={pin} onChange={e => setPin(e.target.value)} placeholder="0000" maxLength="4"
+                  onKeyDown={e => e.key === 'Enter' && confirmar()} />
+              </div>
+              <div style={S.modalFooter}>
+                <button onClick={onClose} style={S.btnSecondary}>Cancelar</button>
+                <button onClick={confirmar} disabled={guardando} style={S.btnPrimary}>{guardando ? 'Guardando...' : '🏢 Cambiar empresa'}</button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ModalAnularEgreso({ egreso, onAnular, onClose, onReclasificar }) {
   const [paso, setPaso]     = useState('auth');
   const [pin, setPin]       = useState('');
   const [motivo, setMotivo] = useState('');
@@ -1392,6 +1517,15 @@ function ModalAnularEgreso({ egreso, onAnular, onClose }) {
               <div style={{ background: '#fee2e2', border: '1px solid #fca5a5', borderRadius: 10, padding: 14, marginBottom: 16, fontSize: 13, color: '#991b1b' }}>
                 🚨 <strong>ACCIÓN CRÍTICA:</strong> Al anular este egreso, se reversa el dinero a la caja {egreso.cajaId}. Esta acción queda en auditoría permanente.
               </div>
+              {/* ✅ EGRESO-EMPRESA-001: anular solo si el gasto NO ocurrió */}
+              {onReclasificar && (
+                <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 10, padding: 12, marginBottom: 16, fontSize: 13, color: '#92400e' }}>
+                  ⚠️ Anula solo si el gasto <strong>no ocurrió</strong>. Anular le dice al sistema que la plata nunca salió y la devuelve a la caja.
+                  <div style={{ marginTop: 8 }}>¿El gasto sí ocurrió y solo pertenece a otra empresa?</div>
+                  <button type="button" onClick={onReclasificar}
+                    style={{ ...S.actionBtn, marginTop: 8, background: '#fef3c7', color: '#92400e', fontWeight: 700 }}>🏢 Cambiar empresa en vez de anular</button>
+                </div>
+              )}
               <div style={{ background: '#f9fafb', border: '1px solid #e5e7eb', borderRadius: 10, padding: 14, marginBottom: 16 }}>
                 <div style={{ fontSize: 12, fontWeight: 600, color: '#64748b', marginBottom: 6 }}>EGRESO A ANULAR:</div>
                 <div style={{ fontSize: 13, fontWeight: 600, color: '#1e293b' }}>{egreso.numero} · {egreso.concepto}</div>
@@ -2462,6 +2596,15 @@ export default function GestionEgresos({ user, onNavegar }) {
     if (!caja) return empresas[0];
     return empresas.find(e => e.id === caja.empresaId) || empresas[0];
   };
+  // ✅ EGRESO-EMPRESA-001: el comprobante sale a nombre de la empresa del
+  // gasto; la de la caja queda solo como respaldo para egresos viejos.
+  const empresaDeEgreso = (eg) => empresas.find(e => e.id === eg?.empresaId) || empresaDeCaja(eg?.cajaId);
+  const hayVariasEmpresas = empresas.length >= 2;
+
+  const reclasificarEmpresa = async (empresaId, motivo, pin) => {
+    const res = await axios.post(`${API}/egresos/${selected.id}/reclasificar-empresa`, { empresaId, motivo, pin }, { headers: getHeaders() });
+    setEgresos(p => p.map(e => e.id === selected.id ? { ...e, empresaId: res.data?.empresaId || empresaId } : e));
+  };
 
   const crearEgreso = async (form) => {
     const nuevo = {
@@ -3285,7 +3428,11 @@ export default function GestionEgresos({ user, onNavegar }) {
                   {esPagado && user?.role === 'admin' && (
                     <button onClick={() => { setSelected(eg); setModal('editarPagado'); }} style={{ ...S.actionBtn, background: '#fee2e2', color: '#991b1b' }}>🔐 Editar</button>
                   )}
-                  <button onClick={() => imprimirEgreso(eg, empresaDeCaja(eg.cajaId))} style={S.actionBtn} title="Imprimir">🖨️</button>
+                  {/* ✅ EGRESO-EMPRESA-001 */}
+                  {esPagado && user?.role === 'admin' && hayVariasEmpresas && (
+                    <button onClick={() => { setSelected(eg); setModal('reclasificarEmpresa'); }} style={{ ...S.actionBtn, background: '#fef3c7', color: '#92400e' }} title="Cambiar empresa del gasto">🏢</button>
+                  )}
+                  <button onClick={() => imprimirEgreso(eg, empresaDeEgreso(eg))} style={S.actionBtn} title="Imprimir">🖨️</button>
                     {/* ✅ EGRESO-EDICION-002: consultar el rastro de cambios.
                         La auditoría ya se guardaba, pero no había cómo verla. */}
                     <button onClick={() => setModalHistorial(eg)} style={S.actionBtn} title="Ver historial de cambios">📜</button>
@@ -3398,10 +3545,14 @@ export default function GestionEgresos({ user, onNavegar }) {
                     {eg.estado === 'PAGADO' && user?.role === 'admin' && (
                       <>
                         <button onClick={() => { setSelected(eg); setModal('editarPagado'); }} style={{ ...S.actionBtn, background: '#fee2e2', color: '#991b1b' }}>✏️ Editar</button>
+                        {/* ✅ EGRESO-EMPRESA-001 */}
+                        {hayVariasEmpresas && (
+                          <button onClick={() => { setSelected(eg); setModal('reclasificarEmpresa'); }} style={{ ...S.actionBtn, background: '#fef3c7', color: '#92400e' }} title="Cambiar empresa del gasto">🏢</button>
+                        )}
                         <button onClick={() => { setSelected(eg); setModal('anular'); }} style={{ ...S.actionBtn, background: '#fecaca', color: '#7f1d1d', fontWeight: 700 }}>🚨 Anular</button>
                       </>
                     )}
-                    <button onClick={() => imprimirEgreso(eg, empresaDeCaja(eg.cajaId))} style={S.actionBtn} title="Imprimir">🖨️</button>
+                    <button onClick={() => imprimirEgreso(eg, empresaDeEgreso(eg))} style={S.actionBtn} title="Imprimir">🖨️</button>
                     {/* ✅ EGRESO-EDICION-002: consultar el rastro de cambios.
                         La auditoría ya se guardaba, pero no había cómo verla. */}
                     <button onClick={() => setModalHistorial(eg)} style={S.actionBtn} title="Ver historial de cambios">📜</button>
@@ -3443,7 +3594,13 @@ export default function GestionEgresos({ user, onNavegar }) {
           onSave={editarPagado}
           onClose={() => { setModal(null); setSelected(null); }} />
       )}
-      {modal === 'anular' && selected && <ModalAnularEgreso egreso={selected} onAnular={anularEgreso} onClose={() => { setModal(null); setSelected(null); }} />}
+      {modal === 'anular' && selected && <ModalAnularEgreso egreso={selected} onAnular={anularEgreso} onClose={() => { setModal(null); setSelected(null); }}
+        onReclasificar={hayVariasEmpresas ? () => setModal('reclasificarEmpresa') : undefined} />}
+      {/* ✅ EGRESO-EMPRESA-001 */}
+      {modal === 'reclasificarEmpresa' && selected && (
+        <ModalReclasificarEmpresa egreso={selected} empresas={empresas} onConfirmar={reclasificarEmpresa}
+          onClose={() => { setModal(null); setSelected(null); }} />
+      )}
 
       {/* ✅ EGRESO-RECLASIFICAR-001 */}
       {modalReclasificar && egresosSeleccionados.length > 0 && (

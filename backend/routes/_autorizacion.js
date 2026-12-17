@@ -38,6 +38,8 @@ const MATRIZ_ACCIONES = {
   cuadrar_egreso:       { roles: ['admin', 'tesoreria'], etiqueta: 'Cuadrar egreso provisional' },
   editar_egreso_pagado: { roles: ['admin'],              etiqueta: 'Editar egreso ya pagado'   },
   anular_egreso:        { roles: ['admin'],              etiqueta: 'Anular egreso pagado'      },
+  // ✅ EGRESO-EMPRESA-001: cambia la empresa del gasto sin mover caja
+  reclasificar_egreso_empresa: { roles: ['admin'], etiqueta: 'Reclasificar egreso a otra empresa' },
 
   // ── Préstamos de nómina (NOMINA-PRESTAMO-001) ─────────────────────────────
   // Mueven dinero de caja y respaldan un descuento de salario: mismo nivel que
