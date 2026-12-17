@@ -58,8 +58,9 @@ const Login = ({ onLoginSuccess }) => {
       setError('Las contrasenas no coinciden');
       return;
     }
-    if (nuevaPassword.length < 6) {
-      setError('La contrasena debe tener al menos 6 caracteres');
+    // ✅ AUTH-RESET-001: mismo mínimo que el registro y el backend
+    if (nuevaPassword.length < 8) {
+      setError('La contrasena debe tener al menos 8 caracteres');
       return;
     }
     setLoading(true);
@@ -142,7 +143,7 @@ const Login = ({ onLoginSuccess }) => {
               <label style={S.label}>Nueva contrasena</label>
               <input type="password" value={nuevaPassword}
                 onChange={e => setNuevaPassword(e.target.value)}
-                placeholder="Minimo 6 caracteres" style={S.input} required />
+                placeholder="Minimo 8 caracteres" style={S.input} required />
             </div>
             <div style={S.inputGroup}>
               <label style={S.label}>Confirmar contrasena</label>

@@ -56,7 +56,9 @@ app.get('/api/health', (req, res) => {
 
 // Routes
 // ⚠️ loginLimiter va SOLO en /api/auth — no afecta ninguna otra ruta
-app.use('/api/auth',      loginLimiter, require('./routes/auth'));
+// ✅ AUTH-RESET-001: recuperar contraseña (antes el router existía pero no estaba montado).
+// Un solo app.use con el limitador una vez: si se monta aparte, el login contaría doble.
+app.use('/api/auth',      loginLimiter, require('./routes/password-reset'), require('./routes/auth'));
 app.use('/api/orders',    authenticate, require('./routes/orders'));
 app.use('/api/clients',   authenticate, require('./routes/clients'));
 app.use('/api/products',  require('./routes/products'));
